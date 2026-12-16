@@ -1,5 +1,5 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 0.2.0
+// @version 0.3.0
 // @author raw-voice
 // @permissions native
 // @platform android-arm64
@@ -40,32 +40,145 @@
     status: {
       type: "button",
       title: "Show status / diagnose",
-      onPress() {
+      async onPress() {
         if (lib === null) {
-          phoenix.ui.toast(
-            "raw-voice: native library is not loaded. Check the plugin console and approve its native-code permission."
-          );
+          const message =
+            "The native library is not loaded. Check the plugin console and approve its native-code permission, then disable and re-enable the plugin.";
+          phoenix.log.warn(`[raw-voice] ${message}`);
+          phoenix.ui.toast(`raw-voice: ${message}`);
           return;
         }
 
         try {
-          const text = phoenix.native.call(lib, "rawvoice_status") || "native library returned no status";
-          phoenix.log.info(`[raw-voice] ${text}`);
-          const activity = /AAudio input buffers=(\d+)/.exec(text);
-          if (activity && Number(activity[1]) === 0) {
-            phoenix.ui.toast(
-              `${text}\nNo AAudio input has reached this hook yet. Start a fresh recording/call; if it stays at 0, Phoenix may be using AudioRecord or MediaRecorder, which this AAudio-only plugin cannot intercept.`
-            );
+          const raw = phoenix.native.call(lib, "rawvoice_status") || "native library returned no status";
+          const report = makeDiagnosticReport(raw);
+          phoenix.log.info(`[raw-voice]\n${report}`);
+
+          // A toast is too short and too narrow for the native counter string.
+          // Sunbird's showSheet is a scrollable native text viewer on mobile.
+          if (phoenix.ui && typeof phoenix.ui.showSheet === "function") {
+            const choice = await phoenix.ui.showSheet({
+              title: "Raw Voice diagnostics",
+              text: report,
+              monospace: true,
+              options: ["Copy full report"],
+            });
+            if (choice === 0) {
+              phoenix.ui.copy(report);
+              phoenix.ui.toast("Diagnostic report copied to clipboard");
+            }
           } else {
-            phoenix.ui.toast(text);
+            // Fallback for older Sunbird builds without showSheet.
+            if (phoenix.ui && typeof phoenix.ui.copy === "function") {
+              phoenix.ui.copy(report);
+              phoenix.ui.toast("Full diagnostic copied to clipboard");
+            } else {
+              phoenix.ui.toast("Diagnostics were written to the plugin log");
+            }
           }
         } catch (err) {
-          phoenix.log.error("[raw-voice] status call failed:", String(err));
-          phoenix.ui.toast(`raw-voice: status call failed: ${String(err)}`);
+          const message = `status call failed: ${String(err)}`;
+          phoenix.log.error("[raw-voice]", message);
+          phoenix.ui.toast(`raw-voice: ${message}`);
         }
       },
     },
   });
+
+  function makeDiagnosticReport(raw) {
+    const segments = String(raw).split("|").map((part) => part.trim());
+    const hooks = segments.find((part) => part.startsWith("hooks:")) || "hooks: unavailable";
+    const calls = segments.find((part) => part.startsWith("calls:")) || "calls: unavailable";
+    const inputPart = segments.find((part) => part.startsWith("AAudio input buffers=")) || "";
+    const boostedPart = segments.find((part) => part.startsWith("boosted=")) || "";
+    const lastPart = segments.find((part) => part.startsWith("last=")) || "";
+
+    function numberFrom(segment, key) {
+      const match = new RegExp("(?:^|\\s)" + key + "=(\\d+)(?:\\s|$)").exec(segment);
+      return match ? Number(match[1]) : null;
+    }
+
+    function valueFrom(segment, key) {
+      const match = new RegExp("(?:^|\\s)" + key + "=([^\\s]+)").exec(segment);
+      return match ? match[1] : "unknown";
+    }
+
+    const presetHook = numberFrom(hooks, "preset");
+    const callbackHook = numberFrom(hooks, "callback");
+    const readHook = numberFrom(hooks, "read");
+    const presetCalls = numberFrom(calls, "preset");
+    const callbackCalls = numberFrom(calls, "callback");
+    const readCalls = numberFrom(calls, "read");
+    const inputBuffers = numberFrom(inputPart, "AAudio input buffers");
+    const boostedBuffers = numberFrom(boostedPart, "boosted");
+    const lastPath = valueFrom(lastPart, "last");
+    const format = numberFrom(lastPart, "format");
+    const channels = numberFrom(lastPart, "channels");
+    const formatName = ({ 1: "PCM 16-bit", 2: "PCM float", 4: "PCM 32-bit" })[format] || "unknown / not detected";
+
+    const findings = [];
+    findings.push(
+      `Preset hook: ${presetHook === 1 ? "installed" : presetHook === 0 ? "NOT installed" : "unknown"}; called ${presetCalls === null ? "?" : presetCalls} time(s).`
+    );
+    findings.push(
+      `Callback hook: ${callbackHook === 1 ? "installed" : callbackHook === 0 ? "NOT installed" : "unknown"}; trampoline called ${callbackCalls === null ? "?" : callbackCalls} time(s).`
+    );
+    findings.push(
+      `Blocking-read hook: ${readHook === 1 ? "installed" : readHook === 0 ? "NOT installed" : "unknown"}; successful reads ${readCalls === null ? "?" : readCalls}.`
+    );
+
+    if (inputBuffers !== null && inputBuffers > 0) {
+      findings.push(
+        `Confirmed: ${inputBuffers} AAudio input buffer(s) reached the plugin. Last path: ${lastPath}; format: ${formatName}; channels: ${channels === null ? "unknown" : channels}.`
+      );
+      if (boostedBuffers !== null && boostedBuffers > 0) {
+        findings.push(
+          `${boostedBuffers} input buffer(s) were processed by the gain stage. This confirms sample processing at the hook, not that Android or Phoenix has disabled every other audio effect.`
+        );
+      } else {
+        findings.push(
+          "No buffers were counted as boosted. Check that Raw microphone is enabled and Volume boost is above 1.0; unsupported sample format can also prevent boosting."
+        );
+      }
+    } else if (callbackCalls !== null && callbackCalls > 0) {
+      findings.push(
+        "The AAudio callback wrapper is running, but no AAudio input buffers have been identified. These callbacks may be for output audio; Phoenix may also be capturing through AudioRecord or another backend."
+      );
+    } else {
+      findings.push(
+        "No AAudio input has reached the plugin yet. Start a new voice-message recording after opening this plugin, then run diagnostics again."
+      );
+    }
+
+    if (readCalls === 0 && callbackCalls > 0) {
+      findings.push(
+        "read=0 is not automatically an error: AAudio callback capture does not use AAudioStream_read."
+      );
+    }
+
+    findings.push(
+      "The UNPROCESSED preset is only a request to Android; the device audio HAL and app may still apply their own processing."
+    );
+
+    return [
+      "RAW VOICE — DIAGNOSTIC REPORT",
+      "",
+      `Plugin settings: enabled=${settings.enabled ? "yes" : "no"}, preset=${String(settings.source)}, gain=${String(settings.gain)}x`,
+      "",
+      "INTERPRETATION",
+      ...findings.map((line) => `• ${line}`),
+      "",
+      "RAW NATIVE COUNTERS",
+      hooks,
+      calls,
+      inputPart || "AAudio input buffers=unavailable",
+      boostedPart || "boosted=unavailable",
+      lastPart || "last=unavailable",
+      "",
+      "LIMITATION",
+      "This plugin hooks AAudio only. It does not intercept Java AudioRecord, MediaRecorder, or Oboe backends that do not use AAudio.",
+    ].join("\n");
+  }
 
   function apply() {
     if (lib === null) return;

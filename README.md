@@ -23,7 +23,7 @@ also be controlled separately by the app, Android, or the device manufacturer.
   sample boosting.
 - **Microphone preset**: Unprocessed (`9`), Generic (`1`), or Voice recognition (`6`).
 - **Volume boost**: `1` leaves samples unchanged; `2` is roughly +6 dB before a soft limiter.
-- **Show status / diagnose**: reports hook installation and real AAudio activity counters.
+- **Show status / diagnose**: opens a scrollable native report with interpreted hook, callback, input-buffer, and gain-stage counters. The report can be copied to the clipboard; it is not shown in a short toast.
 
 Settings apply to streams created after the change. Stop and start the recording or call before
 checking the counters. Do not leave the boost enabled for calls unless that is what you intend.
