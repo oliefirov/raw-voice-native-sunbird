@@ -1,5 +1,5 @@
 // @description Requests unprocessed AAudio input, boosts samples, and can bypass session-attached Android audio effects
-// @version 1.3.0
+// @version 1.3.1
 // @author oliefirov
 // @permissions native hooks
 // @platform android-arm64
@@ -48,9 +48,9 @@
     },
     bypassSessionEffects: {
       type: "switch",
-      title: "Bypass session-based audio effects (experimental)",
-      description: "For new AAudio input streams, requests session ID NONE (-1), preventing Android AudioEffect processors from attaching by session. This is broader than AEC and may remove echo cancellation or other session effects. Test voice messages first; leave off for calls unless you accept that trade-off. Stop and restart recording after changing.",
-      default: false,
+      title: "Bypass session-based audio effects",
+      description: "On by default. Prevents Android session-attached effects such as AEC from attaching to new AAudio input streams. This is broader than AEC and may reduce echo cancellation during live calls. Turn off to restore Phoenix's requested session. Restart recording after changing.",
+      default: true,
       onChange: (value) => apply({ bypassSessionEffects: value }),
     },
     status: {
@@ -297,11 +297,11 @@
 
     if (nativeBypass === 1 || controlBypass === 1) {
       if (bypassForced === 1 && controlActualSession === -1 && sessionId === -1) {
-        findings.push("EXPERIMENTAL BYPASS CONFIRMED: the plugin forced the new AAudio input builder to AAUDIO_SESSION_ID_NONE (-1), and the opened stream reports session ID -1. Android per-session AudioEffect processors such as AEC cannot attach to this stream by session. This does not bypass vendor HAL or Phoenix-side DSP.");
+        findings.push("SESSION-EFFECT BYPASS CONFIRMED: the plugin forced the new AAudio input builder to AAUDIO_SESSION_ID_NONE (-1), and the opened stream reports session ID -1. Android per-session AudioEffect processors such as AEC cannot attach to this stream by session. This does not bypass vendor HAL or Phoenix-side DSP.");
       } else if (bypassForced === 1) {
-        findings.push(`EXPERIMENTAL BYPASS requested and set on the builder, but the opened stream session is ${sessionId === null ? "unknown" : sessionId}; expected -1. Do not assume session effects were bypassed.`);
+        findings.push(`SESSION-EFFECT BYPASS requested and set on the builder, but the opened stream session is ${sessionId === null ? "unknown" : sessionId}; expected -1. Do not assume session effects were bypassed.`);
       } else {
-        findings.push("EXPERIMENTAL BYPASS is enabled in settings, but the native hook did not confirm that an input builder was forced to session ID -1. Check that the direction/session-id/open hooks are installed and restart the recording.");
+        findings.push("SESSION-EFFECT BYPASS is enabled in settings, but the native hook did not confirm that an input builder was forced to session ID -1. Check that the direction/session-id/open hooks are installed and restart the recording.");
       }
       if (requestedSession !== null || appliedSession !== null || controlDirection !== null) {
         findings.push(`Session control details: direction=${controlDirection === 1 ? "input" : controlDirection === 0 ? "output" : "unknown"}; requested_session=${requestedSession === null ? "unknown" : requestedSession}; applied_session=${appliedSession === null ? "unknown" : appliedSession}; actual_session=${controlActualSession === null ? "unknown" : controlActualSession}.`);

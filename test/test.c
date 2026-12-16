@@ -58,6 +58,9 @@ int main(void) {
    float *read_value = dlsym(aaudio, "fake_read_value");
 
    check(init(&api) == 0 && nhooks == 8, "init installs 8 hooks");
+   status(NULL, 0, fake_reply, NULL);
+   check(strstr(reply_buf, "bypass_session_effects=1") != NULL,
+         "native session-effect bypass defaults on before JavaScript configuration");
    Api bad = {2, 0, 0, 0, 0};
    check(init(&bad) == 1, "init refuses an unknown ABI version");
 

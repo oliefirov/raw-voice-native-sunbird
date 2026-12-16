@@ -6,16 +6,18 @@ const source = fs.readFileSync("plugin/raw-voice-native.js.in", "utf8");
 
 // Sunbird JavaScript plugin permissions are whitespace-separated. Keep this
 // header comma-free: "native," is parsed as an invalid permission token.
-assert.match(source, /^\/\/ @version 1\.3\.0$/m);
+assert.match(source, /^\/\/ @version 1\.3\.1$/m);
 assert.match(source, /^\/\/ @permissions native hooks$/m);
 assert.doesNotMatch(source, /^\/\/ @permissions .*[,]/m);
+assert.match(source, /title: "Bypass session-based audio effects"/);
+assert.doesNotMatch(source, /experimental/i);
 
 async function bootPlugin(raw, withBridge = true) {
   let config;
   let report = "";
   const calls = [];
   const bridgeCalls = [];
-  const chosen = { enabled: true, source: "9", gain: "2", bypassSessionEffects: false };
+  const chosen = { enabled: true, source: "9", gain: "2", bypassSessionEffects: true };
   global.phoenix = {
     settings: {
       define(definition) {
@@ -113,7 +115,7 @@ async function runReport(raw) {
   assert(noSessionReport.includes("UNPROCESSED source is not supported"));
   assert(noSessionReport.includes("AAUDIO_SESSION_ID_NONE (-1)"));
   assert(noSessionReport.includes("not rule out device/HAL processing"));
-  assert(noSessionReport.includes("EXPERIMENTAL BYPASS CONFIRMED"));
+  assert(noSessionReport.includes("SESSION-EFFECT BYPASS CONFIRMED"));
   assert(noSessionReport.includes("per-session AudioEffect processors such as AEC cannot attach"));
 
   const nullEffectsStatus = currentNativeStatus.replace(
@@ -147,6 +149,9 @@ async function runReport(raw) {
   // Sunbird invokes onChange with the committed select value. The plugin must
   // forward that exact value, not a stale getter value from its prior setting.
   const plugin = await bootPlugin(currentNativeStatus);
+  assert.strictEqual(plugin.config.bypassSessionEffects.default, true, "session-effect bypass is on by default");
+  const startupConfig = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
+  assert(startupConfig.argument.includes("bypass_session_effects=1"), "startup sends the default-on bypass to native code");
   assert.deepStrictEqual(plugin.bridgeCalls, [
     { moduleId: 61, methodId: 246 },
     { moduleId: 61, methodId: 252 },
@@ -168,7 +173,7 @@ async function runReport(raw) {
   const withoutBridge = await bootPlugin(currentNativeStatus, false);
   assert(withoutBridge.report.includes("unavailable: hooks permission or Android host bridge unavailable"));
 
-  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS Phoenix Voice bridge boolean-result labeling\nPASS graceful no-bridge fallback\nPASS gain selector forwards committed values\nPASS session-effect bypass selector forwards on/off values\n");
+  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS Phoenix Voice bridge boolean-result labeling\nPASS graceful no-bridge fallback\nPASS gain selector forwards committed values\nPASS session-effect bypass defaults on and selector forwards on/off values\n");
 })().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;

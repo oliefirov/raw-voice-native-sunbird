@@ -692,7 +692,8 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
    }
 
    atomic_store(&enabled, 1);
-   atomic_store(&bypass_session_effects, 0);
+   /* Default to bypassing session-attached effects for newly opened input streams. */
+   atomic_store(&bypass_session_effects, 1);
    int ok = 0;
    ok += install(aaudio_handle, "AAudioStreamBuilder_setInputPreset", (void *)detour_preset,
                  &orig_preset, &hooked_preset) == 0;
