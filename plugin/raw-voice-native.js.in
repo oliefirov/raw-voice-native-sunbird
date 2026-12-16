@@ -1,6 +1,6 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 0.6.2
-// @author raw-voice
+// @version 1.0
+// @author oliefirov
 // @permissions native
 // @platform android-arm64
 "use strict";
