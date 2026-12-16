@@ -4,10 +4,11 @@ const vm = require("vm");
 
 const source = fs.readFileSync("plugin/raw-voice-native.js.in", "utf8");
 
-async function bootPlugin(raw) {
+async function bootPlugin(raw, withBridge = true) {
   let config;
   let report = "";
   const calls = [];
+  const bridgeCalls = [];
   const chosen = { enabled: true, source: "9", gain: "2" };
   global.phoenix = {
     settings: {
@@ -24,6 +25,18 @@ async function bootPlugin(raw) {
         return raw;
       },
     },
+    ...(withBridge ? {
+      bridge: {
+        invoke: async (moduleId, methodId) => {
+          bridgeCalls.push({ moduleId, methodId });
+          if (moduleId !== 61) throw new Error("unexpected host module");
+          if (methodId === 246) return { supportsUnprocessed: true, noiseSuppression: "unknown" };
+          if (methodId === 252) return { maxDurationMs: 120000, format: "opus" };
+          if (methodId === 255) return { microphone: "granted" };
+          throw new Error("unexpected Voice method");
+        },
+      },
+    } : {}),
     ui: {
       showSheet: async (args) => {
         report = args.text;
@@ -38,7 +51,7 @@ async function bootPlugin(raw) {
   vm.runInThisContext(source, { filename: "raw-voice-native.js.in" });
   await new Promise((resolve) => setImmediate(resolve));
   await config.status.onPress();
-  return { report, config, calls, chosen };
+  return { report, config, calls, bridgeCalls, chosen };
 }
 
 async function runReport(raw) {
@@ -71,6 +84,10 @@ async function runReport(raw) {
   assert(report.includes("IN_COMMUNICATION"));
   assert(report.includes("UNPROCESSED source is supported"));
   assert(report.includes("Acoustic_Echo_Canceler,Noise_Suppression"));
+  assert(report.includes("PHOENIX VOICE HOST DIAGNOSTICS (READ-ONLY)"));
+  assert(report.includes('Voice.capabilities: {"supportsUnprocessed":true,"noiseSuppression":"unknown"}'));
+  assert(report.includes('Voice.messageCapabilities: {"maxDurationMs":120000,"format":"opus"}'));
+  assert(report.includes('Voice.permissionState: {"microphone":"granted"}'));
   assert(!report.includes("changed_buffers=unavailable"));
   assert(!report.includes("across ? sample"));
 
@@ -111,6 +128,11 @@ async function runReport(raw) {
   // Sunbird invokes onChange with the committed select value. The plugin must
   // forward that exact value, not a stale getter value from its prior setting.
   const plugin = await bootPlugin(currentNativeStatus);
+  assert.deepStrictEqual(plugin.bridgeCalls, [
+    { moduleId: 61, methodId: 246 },
+    { moduleId: 61, methodId: 252 },
+    { moduleId: 61, methodId: 255 },
+  ]);
   plugin.config.gain.onChange("16");
   const gainCall = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
   assert(gainCall.argument.includes("gain=16"));
@@ -118,7 +140,10 @@ async function runReport(raw) {
   const maxGainCall = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
   assert(maxGainCall.argument.includes("gain=64"));
 
-  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS gain selector forwards committed values\n");
+  const withoutBridge = await bootPlugin(currentNativeStatus, false);
+  assert(withoutBridge.report.includes("unavailable: hooks permission or Android host bridge unavailable"));
+
+  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS Phoenix Voice bridge diagnostics\nPASS graceful no-bridge fallback\nPASS gain selector forwards committed values\n");
 })().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;

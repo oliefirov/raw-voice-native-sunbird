@@ -1,6 +1,6 @@
 # raw-voice-native
 
-Source baseline: user-supplied v1.0 release archive. This development update is v1.1.
+Source baseline: user-supplied v1.0 release archive. This development update is v1.2.
 
 A Sunbird native plugin for Android arm64. It requests Android's **AAudio** `UNPROCESSED` input
 preset and can boost samples delivered by AAudio input callbacks or blocking reads. It preallocates
@@ -13,7 +13,7 @@ a per-stream copy for callback input, so it does not modify AAudio's original in
   sample boosting.
 - **Microphone preset**: Unprocessed (`9`), Generic (`1`), or Voice recognition (`6`).
 - **Volume boost**: choose 1×, 2×, 4×, 8×, 16×, 32×, or 64× from a selector. Changes apply immediately; the diagnostic shows the gain value confirmed by the native library.
-- **Show status / diagnose**: opens a scrollable native report with hook counts, opened-stream preset, sample rate, device ID, AAudio session ID, sharing/performance modes, callback/burst sizes, changed-sample counts, precise peak/RMS values, Android AudioManager mode, the platform's UNPROCESSED support property, and a best-effort query of pre-processing effects attached to the AAudio session. The report can be copied to the clipboard.
+- **Show status / diagnose**: opens a scrollable native report with hook counts, opened-stream preset, sample rate, device ID, AAudio session ID, sharing/performance modes, callback/burst sizes, changed-sample counts, precise peak/RMS values, plus best-effort read-only Phoenix Voice host queries (`capabilities`, `messageCapabilities`, and `permissionState`). The report can be copied to the clipboard.
 
 Settings apply to streams created after the change. Stop and start the recording or call before
 checking the counters. Do not leave the boost enabled for calls unless that is what you intend.

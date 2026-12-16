@@ -1,7 +1,7 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 1.1
+// @version 1.2
 // @author oliefirov
-// @permissions native
+// @permissions native, hooks
 // @platform android-arm64
 "use strict";
 (() => {
@@ -60,7 +60,8 @@
 
         try {
           const raw = phoenix.native.call(lib, "rawvoice_status") || "native library returned no status";
-          const report = makeDiagnosticReport(raw);
+          const hostDiagnostics = await collectPhoenixVoiceDiagnostics();
+          const report = makeDiagnosticReport(raw, hostDiagnostics);
           phoenix.log.info(`[raw-voice]\n${report}`);
 
           // A toast is too short and too narrow for the native counter string.
@@ -94,7 +95,54 @@
     },
   });
 
-  function makeDiagnosticReport(raw) {
+  // These are read-only Discord/Phoenix Voice host queries from the Android
+  // host schema. They are intentionally separate from JNI: the native plugin
+  // ABI does not hand this library a JavaVM/JNIEnv. The `hooks` permission is
+  // required for phoenix.bridge; without it, gain processing still works.
+  async function collectPhoenixVoiceDiagnostics() {
+    if (!phoenix.bridge || typeof phoenix.bridge.invoke !== "function") {
+      return { available: false, reason: "hooks permission or Android host bridge unavailable", values: [] };
+    }
+
+    const methods = [
+      ["Voice.capabilities", 246],
+      ["Voice.messageCapabilities", 252],
+      ["Voice.permissionState", 255],
+    ];
+    const values = [];
+
+    for (const [name, methodId] of methods) {
+      try {
+        const value = await phoenix.bridge.invoke(61, methodId);
+        values.push({ name, ok: true, value: sanitizeHostValue(value) });
+      } catch (err) {
+        values.push({ name, ok: false, error: String(err) });
+      }
+    }
+    return { available: true, values };
+  }
+
+  function sanitizeHostValue(value, depth = 0) {
+    if (depth > 5) return "[depth limit]";
+    if (value === null || value === undefined) return value === null ? null : "undefined";
+    if (typeof value === "string") return value.length > 1200 ? value.slice(0, 1200) + "…[truncated]" : value;
+    if (typeof value === "number" || typeof value === "boolean") return value;
+    if (Array.isArray(value)) return value.slice(0, 40).map((item) => sanitizeHostValue(item, depth + 1));
+    if (typeof value === "object") {
+      const output = {};
+      for (const key of Object.keys(value).slice(0, 60)) {
+        if (/(token|password|secret|authorization|credential)/i.test(key)) {
+          output[key] = "[redacted]";
+        } else {
+          output[key] = sanitizeHostValue(value[key], depth + 1);
+        }
+      }
+      return output;
+    }
+    return String(value);
+  }
+
+  function makeDiagnosticReport(raw, hostDiagnostics) {
     const segments = String(raw).split("|").map((part) => part.trim());
     const hooks = segments.find((part) => part.startsWith("hooks:")) || "hooks: unavailable";
     const calls = segments.find((part) => part.startsWith("calls:")) || "calls: unavailable";
@@ -170,6 +218,15 @@
     const sessionEffects = valueFrom(androidInfoPart, "session_effects");
     const presetNames = ({ 1: "GENERIC", 6: "VOICE_RECOGNITION", 7: "VOICE_COMMUNICATION", 9: "UNPROCESSED", 10: "VOICE_PERFORMANCE" });
     const formatName = ({ 1: "PCM 16-bit", 2: "PCM float", 4: "PCM 32-bit" })[format] || "unknown / not detected";
+
+    function safeJson(value) {
+      try {
+        const text = JSON.stringify(value);
+        return text === undefined ? String(value) : (text.length > 1600 ? text.slice(0, 1600) + "…[truncated]" : text);
+      } catch (_) {
+        return String(value);
+      }
+    }
 
     function formatLevel(micro, milli) {
       const level = micro !== null ? micro / 1000000 : (milli !== null ? milli / 1000 : null);
@@ -251,6 +308,10 @@
       findings.push(`Opened AAudio stream: sample_rate=${sampleRate === null || sampleRate === -2 ? "unavailable" : `${sampleRate} Hz`}; device_id=${deviceId === null || deviceId === -2 ? "unavailable" : deviceId}; session_id=${sessionId === null ? "unknown" : sessionId}; sharing=${sharingLabel}; performance=${performanceLabel}; frames_per_burst=${framesPerBurst === null || framesPerBurst === -2 ? "unavailable" : framesPerBurst}; frames_per_callback=${framesPerCallback === null || framesPerCallback === -2 ? "unavailable" : framesPerCallback}.`);
     }
 
+    if (valueFrom(androidInfoPart, "jni") === "unavailable") {
+      findings.push("The native library could not discover a JavaVM through JNI_GetCreatedJavaVMs. Android does not expose the JNI Invocation API as a normal NDK app interface; this is a limitation of the native probe, not evidence that Android effects are absent. The Phoenix Voice host queries below use Sunbird's separate Android bridge.");
+    }
+
     if (audioMode !== null && audioMode >= 0) {
       const modeLabel = ({ 0: "NORMAL", 1: "RINGTONE", 2: "IN_CALL", 3: "IN_COMMUNICATION", 4: "CALL_SCREENING" })[audioMode] || `mode ${audioMode}`;
       findings.push(`Android AudioManager mode: ${modeLabel} (${audioMode}). This describes routing/communication mode; it is not proof by itself that a microphone effect is active.`);
@@ -309,6 +370,13 @@
       "",
       "INTERPRETATION",
       ...findings.map((line) => `• ${line}`),
+      "",
+      "PHOENIX VOICE HOST DIAGNOSTICS (READ-ONLY)",
+      ...(hostDiagnostics && hostDiagnostics.available
+        ? hostDiagnostics.values.map((entry) => entry.ok
+          ? `${entry.name}: ${safeJson(entry.value)}`
+          : `${entry.name}: query failed (${entry.error})`)
+        : [`unavailable: ${hostDiagnostics ? hostDiagnostics.reason : "not queried"}`]),
       "",
       "RAW NATIVE COUNTERS",
       hooks,
