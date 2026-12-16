@@ -14,6 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate JavaScript plugin metadata
+        run: |
+          grep -Fx '// @permissions native hooks' plugin/raw-voice-native.js.in
+          ! grep -Eq '^// @permissions .*[,]' plugin/raw-voice-native.js.in
+
       - name: Test the JavaScript diagnostic parser
         run: node test/diagnostic_test.js
 
