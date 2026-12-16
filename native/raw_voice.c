@@ -599,10 +599,11 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
       default: break;
    }
 
-   char out[1400];
+   char out[1600];
    snprintf(out, sizeof out,
             "hooks: preset=%d open=%d close=%d callback=%d read=%d | "
             "calls: preset=%llu open=%llu close=%llu callback=%llu read=%llu | "
+            "config: enabled=%d gain=%g preset=%d | "
             "input_streams=%llu | AAudio input buffers=%llu | "
             "boosted=%llu | changed_buffers=%llu changed_samples=%llu processed_samples=%llu nonzero_samples=%llu callback_copy_bypassed=%llu | "
             "preset_applied=%d actual_input_preset=%d | "
@@ -620,6 +621,9 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
             atomic_load(&close_calls),
             atomic_load(&callback_calls),
             atomic_load(&read_calls),
+            atomic_load(&enabled) ? 1 : 0,
+            (double)atomic_load(&gain),
+            atomic_load(&preset),
             atomic_load(&input_streams),
             atomic_load(&input_buffers),
             atomic_load(&boosted_buffers),

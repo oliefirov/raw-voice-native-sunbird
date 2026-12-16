@@ -1,5 +1,5 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 0.6.1
+// @version 0.6.2
 // @author raw-voice
 // @permissions native
 // @platform android-arm64
@@ -16,7 +16,7 @@
       title: "Raw microphone",
       description: "Requests unprocessed input for new AAudio streams and enables the optional gain boost.",
       default: true,
-      onChange: () => apply(),
+      onChange: (value) => apply({ enabled: value }),
     },
     source: {
       type: "select",
@@ -28,14 +28,23 @@
         { value: "6", label: "Voice recognition" },
       ],
       default: "9",
-      onChange: () => apply(),
+      onChange: (value) => apply({ source: value }),
     },
     gain: {
-      type: "number",
+      type: "select",
       title: "Volume boost",
-      description: "1 is unchanged; 2 is roughly +6 dB before soft limiting. Affects AAudio input only.",
-      default: 2,
-      onChange: () => apply(),
+      description: "Choose a multiplier. Applies immediately to new AAudio input callback buffers; 1× is unchanged.",
+      options: [
+        { value: "1", label: "1× — unchanged" },
+        { value: "2", label: "2× — +6 dB" },
+        { value: "4", label: "4× — +12 dB" },
+        { value: "8", label: "8× — +18 dB" },
+        { value: "16", label: "16× — +24 dB" },
+        { value: "32", label: "32× — +30 dB" },
+        { value: "64", label: "64× — +36 dB" },
+      ],
+      default: "2",
+      onChange: (value) => apply({ gain: value }),
     },
     status: {
       type: "button",
@@ -98,6 +107,7 @@
     const maxPart = segments.find((part) => part.startsWith("max_levels=")) || "";
     const streamPart = segments.find((part) => part.startsWith("input_streams=")) || "";
     const presetPart = segments.find((part) => part.startsWith("preset_applied=")) || "";
+    const configPart = segments.find((part) => part.startsWith("config:")) || "";
 
     function numberFrom(segment, key) {
       const match = new RegExp("(?:^|\\s)" + key + "=(-?\\d+)(?:\\s|$)").exec(segment);
@@ -143,6 +153,9 @@
     const nonzeroSamples = numberFrom(metricsPart, "nonzero_samples");
     const appliedPreset = numberFrom(presetPart, "preset_applied");
     const actualPreset = numberFrom(presetPart, "actual_input_preset");
+    const nativeGain = numberFrom(configPart, "gain");
+    const nativeEnabled = numberFrom(configPart, "enabled");
+    const nativePreset = numberFrom(configPart, "preset");
     const presetNames = ({ 1: "GENERIC", 6: "VOICE_RECOGNITION", 7: "VOICE_COMMUNICATION", 9: "UNPROCESSED", 10: "VOICE_PERFORMANCE" });
     const formatName = ({ 1: "PCM 16-bit", 2: "PCM float", 4: "PCM 32-bit" })[format] || "unknown / not detected";
 
@@ -154,6 +167,14 @@
     }
 
     const findings = [];
+    if (nativeGain !== null) {
+      findings.push(`Native library confirms active gain=${nativeGain}x, enabled=${nativeEnabled === 1 ? "yes" : nativeEnabled === 0 ? "no" : "unknown"}, preset=${nativePreset === null ? "unknown" : nativePreset}.`);
+      if (Math.abs(nativeGain - Number(settings.gain)) > 0.0001) {
+        findings.push(`WARNING: the setting shown by Sunbird (${String(settings.gain)}x) does not match the gain currently stored in the native library (${nativeGain}x).`);
+      }
+    } else {
+      findings.push("Native gain configuration is not exposed by this older native library; update the native binary to verify the active multiplier.");
+    }
     findings.push(
       `Preset hook: ${presetHook === 1 ? "installed" : presetHook === 0 ? "NOT installed" : "unknown"}; called ${presetCalls === null ? "?" : presetCalls} time(s).`
     );
@@ -235,6 +256,7 @@
       "RAW VOICE — DIAGNOSTIC REPORT",
       "",
       `Plugin settings: enabled=${settings.enabled ? "yes" : "no"}, preset=${String(settings.source)}, gain=${String(settings.gain)}x`,
+      configPart || "config: native configuration unavailable",
       "",
       "INTERPRETATION",
       ...findings.map((line) => `• ${line}`),
@@ -242,6 +264,7 @@
       "RAW NATIVE COUNTERS",
       hooks,
       calls,
+      configPart || "config: unavailable",
       streamPart || "input_streams=unavailable",
       inputPart || "AAudio input buffers=unavailable",
       boostedPart || "boosted=unavailable",
@@ -255,12 +278,23 @@
     ].join("\n");
   }
 
-  function apply() {
+  function apply(overrides = {}) {
     if (lib === null) return;
-    const value = Number(settings.gain);
-    const safeGain = Number.isFinite(value) && value > 0 ? Math.min(value, 64) : 2;
-    const enabled = settings.enabled ? 1 : 0;
-    const source = String(settings.source || "9");
+
+    // Sunbird passes the committed value to onChange. Prefer it over a getter
+    // read so the exact selection is what reaches the native library.
+    const enabledValue = Object.prototype.hasOwnProperty.call(overrides, "enabled")
+      ? overrides.enabled : settings.enabled;
+    const sourceValue = Object.prototype.hasOwnProperty.call(overrides, "source")
+      ? overrides.source : settings.source;
+    const gainValue = Object.prototype.hasOwnProperty.call(overrides, "gain")
+      ? overrides.gain : settings.gain;
+
+    const value = Number(gainValue);
+    const supportedGains = [1, 2, 4, 8, 16, 32, 64];
+    const safeGain = supportedGains.includes(value) ? value : 2;
+    const enabled = enabledValue ? 1 : 0;
+    const source = String(sourceValue || "9");
 
     try {
       const reply = phoenix.native.call(
@@ -268,7 +302,11 @@
         "rawvoice_configure",
         `enabled=${enabled} gain=${safeGain} preset=${source}`
       );
-      phoenix.log.info(`[raw-voice] settings applied: ${reply || "no reply"}`);
+      const response = String(reply || "");
+      phoenix.log.info(`[raw-voice] settings applied: ${response || "no reply"}`);
+      if (response && !response.includes(`gain=${safeGain}`)) {
+        phoenix.log.error(`[raw-voice] native library did not confirm requested gain ${safeGain}x: ${response}`);
+      }
     } catch (err) {
       phoenix.log.error("[raw-voice] applying settings failed:", String(err));
     }

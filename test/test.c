@@ -81,6 +81,7 @@ int main(void) {
    check(strstr(reply_buf, "peak_before_milli=900") != NULL && strstr(reply_buf, "peak_after_milli=998") != NULL, "status measures gain-stage peak change");
    check(strstr(reply_buf, "peak_before_micro=900000") != NULL && strstr(reply_buf, "peak_after_micro=998022") != NULL, "status preserves sub-milli peak detail");
    check(strstr(reply_buf, "max_levels=since_load") != NULL && strstr(reply_buf, "peak_before_micro=900000") != NULL, "status tracks maximum levels across callback buffers");
+   check(strstr(reply_buf, "config: enabled=1 gain=2 preset=9") != NULL, "status reports the native library's active gain configuration");
    check(near(buf[0], 0.1f) && near(buf[1], 0.4f), "AAudio source callback buffer remains unchanged; modified copy is forwarded");
    check(near(seen[0], 0.2f) && near(seen[1], 0.7848f) && near(seen[2], -0.9046f) && near(seen[3], 0.9980f), "float input boosted with soft limit");
    float quiet[4] = {0.1f, 0.4f, -0.5f, 0.9f};
@@ -134,6 +135,26 @@ int main(void) {
    check(strstr(reply_buf, "nonzero_samples=13") != NULL, "status counts non-zero source samples");
    check(strstr(reply_buf, "callback_copy_bypassed=0") != NULL, "callback input was copied before modification");
    check(strstr(reply_buf, "peak_before_milli=") != NULL && strstr(reply_buf, "rms_after_milli=") != NULL, "status reports input/output sample levels");
+
+   configure((const uint8_t *)"enabled=1 gain=16 preset=9", strlen("enabled=1 gain=16 preset=9"), fake_reply, NULL);
+   float small16[2] = {0.001f, -0.001f};
+   setcb(NULL, app_cb, NULL);
+   tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
+   wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
+   tramp(in, wrapped, small16, 2);
+   check(near(seen[0], 0.016f) && near(seen[1], -0.016f), "16x gain reaches the app callback");
+   status(NULL, 0, fake_reply, NULL);
+   check(strstr(reply_buf, "config: enabled=1 gain=16 preset=9") != NULL, "status confirms 16x is active in native code");
+
+   configure((const uint8_t *)"enabled=1 gain=64 preset=9", strlen("enabled=1 gain=64 preset=9"), fake_reply, NULL);
+   float small64[2] = {0.001f, -0.001f};
+   tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
+   wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
+   tramp(in, wrapped, small64, 2);
+   check(near(seen[0], 0.064f) && near(seen[1], -0.064f), "64x gain reaches the app callback");
+   status(NULL, 0, fake_reply, NULL);
+   check(strstr(reply_buf, "config: enabled=1 gain=64 preset=9") != NULL, "status confirms 64x is active in native code");
+
    check(close_stream(opened) == 0, "close hook releases the stream context for reuse");
    unload();
    configure(NULL, 0, fake_reply, NULL);

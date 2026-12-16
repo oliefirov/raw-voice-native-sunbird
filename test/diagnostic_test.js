@@ -4,19 +4,25 @@ const vm = require("vm");
 
 const source = fs.readFileSync("plugin/raw-voice-native.js.in", "utf8");
 
-async function runReport(raw) {
+async function bootPlugin(raw) {
   let config;
   let report = "";
+  const calls = [];
+  const chosen = { enabled: true, source: "9", gain: "2" };
   global.phoenix = {
     settings: {
       define(definition) {
         config = definition;
-        return { enabled: true, source: "9", gain: 2 };
+        return chosen;
       },
     },
     native: {
       load: async () => 1,
-      call: () => raw,
+      call: (_lib, name, argument) => {
+        calls.push({ name, argument });
+        if (name === "rawvoice_configure") return String(argument);
+        return raw;
+      },
     },
     ui: {
       showSheet: async (args) => {
@@ -32,13 +38,18 @@ async function runReport(raw) {
   vm.runInThisContext(source, { filename: "raw-voice-native.js.in" });
   await new Promise((resolve) => setImmediate(resolve));
   await config.status.onPress();
-  return report;
+  return { report, config, calls, chosen };
+}
+
+async function runReport(raw) {
+  return (await bootPlugin(raw)).report;
 }
 
 (async () => {
   const currentNativeStatus =
     "hooks: preset=1 open=1 close=1 callback=1 read=1 | " +
     "calls: preset=1 open=1 close=1 callback=589 read=0 | " +
+    "config: enabled=1 gain=64 preset=9 | " +
     "input_streams=1 | AAudio input buffers=589 | boosted=589 | " +
     "changed_buffers=553 changed_samples=373177 processed_samples=376960 nonzero_samples=374000 callback_copy_bypassed=0 | " +
     "preset_applied=9 actual_input_preset=9 | " +
@@ -46,6 +57,7 @@ async function runReport(raw) {
     "max_levels=since_load peak_before_micro=16000 peak_after_micro=32000 rms_before_micro=4500 rms_after_micro=9000";
 
   const report = await runReport(currentNativeStatus);
+  assert(report.includes("Native library confirms active gain=64x"));
   assert(report.includes("553 buffer(s) contained sample changes"));
   assert(report.includes("373177 of 376960 processed samples changed"));
   assert(report.includes("0.016000"));
@@ -62,7 +74,17 @@ async function runReport(raw) {
   assert(legacyReport.includes("373177 sample(s) changed"));
   assert(!legacyReport.includes("changed_buffers=unavailable"));
 
-  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\n");
+  // Sunbird invokes onChange with the committed select value. The plugin must
+  // forward that exact value, not a stale getter value from its prior setting.
+  const plugin = await bootPlugin(currentNativeStatus);
+  plugin.config.gain.onChange("16");
+  const gainCall = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
+  assert(gainCall.argument.includes("gain=16"));
+  plugin.config.gain.onChange("64");
+  const maxGainCall = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
+  assert(maxGainCall.argument.includes("gain=64"));
+
+  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS gain selector forwards committed values\n");
 })().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;

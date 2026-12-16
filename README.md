@@ -26,7 +26,7 @@ also be controlled separately by the app, Android, or the device manufacturer.
   the optional sample boost. Turning it off passes the app's requested preset through and disables
   sample boosting.
 - **Microphone preset**: Unprocessed (`9`), Generic (`1`), or Voice recognition (`6`).
-- **Volume boost**: `1` leaves samples unchanged; `2` is roughly +6 dB before a soft limiter.
+- **Volume boost**: choose 1×, 2×, 4×, 8×, 16×, 32×, or 64× from a selector. Changes apply immediately; the diagnostic shows the gain value confirmed by the native library.
 - **Show status / diagnose**: opens a scrollable native report with hook counts, opened-stream input preset, changed-sample counts, processed/non-zero sample totals, precise peak/RMS values for the last buffer, and the loudest-buffer peak/RMS since plugin load. The report can be copied to the clipboard; it is not shown in a short toast.
 
 Settings apply to streams created after the change. Stop and start the recording or call before
@@ -34,7 +34,7 @@ checking the counters. Do not leave the boost enabled for calls unless that is w
 
 ## Build and install
 
-1. Push a version tag such as `v0.6.1`. The GitHub Actions workflow builds `libraw_voice_native.so`
+1. Push a version tag such as `v0.6.2`. The GitHub Actions workflow builds `libraw_voice_native.so`
    for Android arm64, renders `raw-voice-native.js` with that release's URL and SHA-256, and attaches
    both files to the release.
 2. Install **`raw-voice-native.js`** in Sunbird → Settings → Sunbird → Plugins. The `.js.in` file in
