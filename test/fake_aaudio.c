@@ -9,13 +9,25 @@ typedef struct {
 } Stream;
 
 int32_t fake_last_preset = -1;
+int32_t fake_last_direction = 0;
+int32_t fake_last_session_id = 0;
+int32_t fake_builder_delete_count = 0;
 DataCallback fake_cb;
 void *fake_cb_user;
 float fake_read_value = 0.1f;
 static Stream fake_opened_stream = {1, 2, 1, 9, 48000, 5, 42, 1, 12, 192, 192};
 
 void AAudioStreamBuilder_setInputPreset(void *b, int32_t p) { (void)b; fake_last_preset = p; fake_opened_stream.preset = p; }
-int32_t AAudioStreamBuilder_openStream(void *b, void **out) { (void)b; *out = &fake_opened_stream; return 0; }
+void AAudioStreamBuilder_setDirection(void *b, int32_t d) { (void)b; fake_last_direction = d; }
+void AAudioStreamBuilder_setSessionId(void *b, int32_t id) { (void)b; fake_last_session_id = id; }
+void AAudioStreamBuilder_delete(void *b) { (void)b; fake_builder_delete_count++; }
+int32_t AAudioStreamBuilder_openStream(void *b, void **out) {
+   (void)b;
+   fake_opened_stream.direction = fake_last_direction;
+   fake_opened_stream.session_id = fake_last_session_id == 0 ? 42 : fake_last_session_id;
+   *out = &fake_opened_stream;
+   return 0;
+}
 int32_t AAudioStream_close(void *s) { (void)s; return 0; }
 int32_t AAudioStream_getInputPreset(void *s) { return ((Stream *)s)->preset; }
 int32_t AAudioStream_getBufferCapacityInFrames(void *s) { (void)s; return 4; }

@@ -6,7 +6,7 @@ const source = fs.readFileSync("plugin/raw-voice-native.js.in", "utf8");
 
 // Sunbird JavaScript plugin permissions are whitespace-separated. Keep this
 // header comma-free: "native," is parsed as an invalid permission token.
-assert.match(source, /^\/\/ @version 1\.2\.2$/m);
+assert.match(source, /^\/\/ @version 1\.3\.0$/m);
 assert.match(source, /^\/\/ @permissions native hooks$/m);
 assert.doesNotMatch(source, /^\/\/ @permissions .*[,]/m);
 
@@ -15,7 +15,7 @@ async function bootPlugin(raw, withBridge = true) {
   let report = "";
   const calls = [];
   const bridgeCalls = [];
-  const chosen = { enabled: true, source: "9", gain: "2" };
+  const chosen = { enabled: true, source: "9", gain: "2", bypassSessionEffects: false };
   global.phoenix = {
     settings: {
       define(definition) {
@@ -66,9 +66,10 @@ async function runReport(raw) {
   const currentNativeStatus =
     "hooks: preset=1 open=1 close=1 callback=1 read=1 | " +
     "calls: preset=1 open=1 close=1 callback=589 read=0 | " +
-    "config: enabled=1 gain=64 preset=9 | " +
+    "config: enabled=1 gain=64 preset=9 bypass_session_effects=0 | " +
     "input_streams=1 | " +
     "stream: sample_rate=48000 device_id=5 session_id=42 sharing_mode=1 performance_mode=12 frames_per_burst=192 frames_per_callback=192 | " +
+    "session_control: bypass=0 direction=1 requested=0 applied=0 actual=42 forced=0 | " +
     "android: jni=ok audio_mode=3 unprocessed_supported=true session_effects=Acoustic_Echo_Canceler,Noise_Suppression | " +
     "AAudio input buffers=589 | boosted=589 | " +
     "changed_buffers=553 changed_samples=373177 processed_samples=376960 nonzero_samples=374000 callback_copy_bypassed=0 | " +
@@ -85,6 +86,7 @@ async function runReport(raw) {
   assert(report.includes("sample_rate=48000 Hz"));
   assert(report.includes("device_id=5"));
   assert(report.includes("session_id=42"));
+  assert(report.includes("Session-based effect bypass is OFF"));
   assert(report.includes("IN_COMMUNICATION"));
   assert(report.includes("UNPROCESSED source is supported"));
   assert(report.includes("Acoustic_Echo_Canceler,Noise_Suppression"));
@@ -103,12 +105,16 @@ async function runReport(raw) {
 
   const noSessionStatus = currentNativeStatus
     .replace("session_id=42", "session_id=-1")
+    .replace("bypass_session_effects=0", "bypass_session_effects=1")
+    .replace("session_control: bypass=0 direction=1 requested=0 applied=0 actual=42 forced=0", "session_control: bypass=1 direction=1 requested=0 applied=-1 actual=-1 forced=1")
     .replace("unprocessed_supported=true", "unprocessed_supported=false")
     .replace("session_effects=Acoustic_Echo_Canceler,Noise_Suppression", "session_effects=not_queryable_no_session_id");
   const noSessionReport = await runReport(noSessionStatus);
   assert(noSessionReport.includes("UNPROCESSED source is not supported"));
   assert(noSessionReport.includes("AAUDIO_SESSION_ID_NONE (-1)"));
   assert(noSessionReport.includes("not rule out device/HAL processing"));
+  assert(noSessionReport.includes("EXPERIMENTAL BYPASS CONFIRMED"));
+  assert(noSessionReport.includes("per-session AudioEffect processors such as AEC cannot attach"));
 
   const nullEffectsStatus = currentNativeStatus.replace(
     "session_effects=Acoustic_Echo_Canceler,Noise_Suppression",
@@ -152,11 +158,17 @@ async function runReport(raw) {
   plugin.config.gain.onChange("64");
   const maxGainCall = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
   assert(maxGainCall.argument.includes("gain=64"));
+  plugin.config.bypassSessionEffects.onChange(true);
+  const bypassCall = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
+  assert(bypassCall.argument.includes("bypass_session_effects=1"));
+  plugin.config.bypassSessionEffects.onChange(false);
+  const bypassOffCall = plugin.calls.filter((call) => call.name === "rawvoice_configure").at(-1);
+  assert(bypassOffCall.argument.includes("bypass_session_effects=0"));
 
   const withoutBridge = await bootPlugin(currentNativeStatus, false);
   assert(withoutBridge.report.includes("unavailable: hooks permission or Android host bridge unavailable"));
 
-  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS Phoenix Voice bridge boolean-result labeling\nPASS graceful no-bridge fallback\nPASS gain selector forwards committed values\n");
+  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS Phoenix Voice bridge boolean-result labeling\nPASS graceful no-bridge fallback\nPASS gain selector forwards committed values\nPASS session-effect bypass selector forwards on/off values\n");
 })().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;

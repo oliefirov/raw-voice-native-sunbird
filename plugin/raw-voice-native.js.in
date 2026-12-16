@@ -1,5 +1,5 @@
-// @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 1.2.2
+// @description Requests unprocessed AAudio input, boosts samples, and can bypass session-attached Android audio effects
+// @version 1.3.0
 // @author oliefirov
 // @permissions native hooks
 // @platform android-arm64
@@ -45,6 +45,13 @@
       ],
       default: "2",
       onChange: (value) => apply({ gain: value }),
+    },
+    bypassSessionEffects: {
+      type: "switch",
+      title: "Bypass session-based audio effects (experimental)",
+      description: "For new AAudio input streams, requests session ID NONE (-1), preventing Android AudioEffect processors from attaching by session. This is broader than AEC and may remove echo cancellation or other session effects. Test voice messages first; leave off for calls unless you accept that trade-off. Stop and restart recording after changing.",
+      default: false,
+      onChange: (value) => apply({ bypassSessionEffects: value }),
     },
     status: {
       type: "button",
@@ -139,6 +146,7 @@
     const configPart = segments.find((part) => part.startsWith("config:")) || "";
     const streamInfoPart = segments.find((part) => part.startsWith("stream:")) || "";
     const androidInfoPart = segments.find((part) => part.startsWith("android:")) || "";
+    const sessionControlPart = segments.find((part) => part.startsWith("session_control:")) || "";
 
     function numberFrom(segment, key) {
       const match = new RegExp("(?:^|\\s)" + key + "=(-?\\d+)(?:\\s|$)").exec(segment);
@@ -197,6 +205,13 @@
     const audioMode = numberFrom(androidInfoPart, "audio_mode");
     const unprocessedSupport = valueFrom(androidInfoPart, "unprocessed_supported");
     const sessionEffects = valueFrom(androidInfoPart, "session_effects");
+    const nativeBypass = numberFrom(configPart, "bypass_session_effects");
+    const controlBypass = numberFrom(sessionControlPart, "bypass");
+    const controlDirection = numberFrom(sessionControlPart, "direction");
+    const requestedSession = numberFrom(sessionControlPart, "requested");
+    const appliedSession = numberFrom(sessionControlPart, "applied");
+    const controlActualSession = numberFrom(sessionControlPart, "actual");
+    const bypassForced = numberFrom(sessionControlPart, "forced");
     const presetNames = ({ 1: "GENERIC", 6: "VOICE_RECOGNITION", 7: "VOICE_COMMUNICATION", 9: "UNPROCESSED", 10: "VOICE_PERFORMANCE" });
     const formatName = ({ 1: "PCM 16-bit", 2: "PCM float", 4: "PCM 32-bit" })[format] || "unknown / not detected";
 
@@ -280,6 +295,21 @@
       findings.push(`Opened AAudio stream: sample_rate=${sampleRate === null || sampleRate === -2 ? "unavailable" : `${sampleRate} Hz`}; device_id=${deviceId === null || deviceId === -2 ? "unavailable" : deviceId}; session_id=${sessionId === null ? "unknown" : sessionId}; sharing=${sharingLabel}; performance=${performanceLabel}; frames_per_burst=${framesPerBurst === null || framesPerBurst === -2 ? "unavailable" : framesPerBurst}; frames_per_callback=${framesPerCallback === null || framesPerCallback === -2 ? "unavailable" : framesPerCallback}.`);
     }
 
+    if (nativeBypass === 1 || controlBypass === 1) {
+      if (bypassForced === 1 && controlActualSession === -1 && sessionId === -1) {
+        findings.push("EXPERIMENTAL BYPASS CONFIRMED: the plugin forced the new AAudio input builder to AAUDIO_SESSION_ID_NONE (-1), and the opened stream reports session ID -1. Android per-session AudioEffect processors such as AEC cannot attach to this stream by session. This does not bypass vendor HAL or Phoenix-side DSP.");
+      } else if (bypassForced === 1) {
+        findings.push(`EXPERIMENTAL BYPASS requested and set on the builder, but the opened stream session is ${sessionId === null ? "unknown" : sessionId}; expected -1. Do not assume session effects were bypassed.`);
+      } else {
+        findings.push("EXPERIMENTAL BYPASS is enabled in settings, but the native hook did not confirm that an input builder was forced to session ID -1. Check that the direction/session-id/open hooks are installed and restart the recording.");
+      }
+      if (requestedSession !== null || appliedSession !== null || controlDirection !== null) {
+        findings.push(`Session control details: direction=${controlDirection === 1 ? "input" : controlDirection === 0 ? "output" : "unknown"}; requested_session=${requestedSession === null ? "unknown" : requestedSession}; applied_session=${appliedSession === null ? "unknown" : appliedSession}; actual_session=${controlActualSession === null ? "unknown" : controlActualSession}.`);
+      }
+    } else if (nativeBypass === 0 || controlBypass === 0) {
+      findings.push("Session-based effect bypass is OFF. The plugin preserves Phoenix's requested AAudio session ID; Android session effects such as the AEC shown in your AudioFlinger dump may remain active.");
+    }
+
     if (valueFrom(androidInfoPart, "jni") === "unavailable") {
       findings.push("The native library could not discover a JavaVM through JNI_GetCreatedJavaVMs. Android does not expose the JNI Invocation API as a normal NDK app interface; this is a limitation of the native probe, not evidence that Android effects are absent. The Phoenix Voice host queries below use Sunbird's separate Android bridge.");
     }
@@ -337,7 +367,7 @@
     return [
       "RAW VOICE — DIAGNOSTIC REPORT",
       "",
-      `Plugin settings: enabled=${settings.enabled ? "yes" : "no"}, preset=${String(settings.source)}, gain=${String(settings.gain)}x`,
+      `Plugin settings: enabled=${nativeEnabled === 1 ? "yes" : nativeEnabled === 0 ? "no" : settings.enabled ? "yes" : "no"}, preset=${nativePreset === null ? String(settings.source) : String(nativePreset)}, gain=${nativeGain === null ? String(settings.gain) : String(nativeGain)}x, bypass_session_effects=${nativeBypass === 1 ? "yes" : nativeBypass === 0 ? "no" : settings.bypassSessionEffects ? "yes" : "no"}`,
       configPart || "config: native configuration unavailable",
       "",
       "INTERPRETATION",
@@ -357,6 +387,7 @@
       configPart || "config: unavailable",
       streamPart || "input_streams=unavailable",
       streamInfoPart || "stream: unavailable",
+      sessionControlPart || "session_control: unavailable",
       androidInfoPart || "android: framework diagnostics unavailable",
       inputPart || "AAudio input buffers=unavailable",
       boostedPart || "boosted=unavailable",
@@ -381,6 +412,8 @@
       ? overrides.source : settings.source;
     const gainValue = Object.prototype.hasOwnProperty.call(overrides, "gain")
       ? overrides.gain : settings.gain;
+    const bypassSessionEffectsValue = Object.prototype.hasOwnProperty.call(overrides, "bypassSessionEffects")
+      ? overrides.bypassSessionEffects : settings.bypassSessionEffects;
 
     const value = Number(gainValue);
     const supportedGains = [1, 2, 4, 8, 16, 32, 64];
@@ -392,7 +425,7 @@
       const reply = phoenix.native.call(
         lib,
         "rawvoice_configure",
-        `enabled=${enabled} gain=${safeGain} preset=${source}`
+        `enabled=${enabled} gain=${safeGain} preset=${source} bypass_session_effects=${bypassSessionEffectsValue ? 1 : 0}`
       );
       const response = String(reply || "");
       phoenix.log.info(`[raw-voice] settings applied: ${response || "no reply"}`);

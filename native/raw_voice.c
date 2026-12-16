@@ -34,7 +34,8 @@ typedef struct {
 typedef void (*Reply)(void *slot, const uint8_t *bytes, size_t len);
 
 enum { LOG_ERROR = 0, LOG_WARN = 1, LOG_INFO = 2 };
-enum { AAUDIO_DIRECTION_INPUT = 1 };
+enum { AAUDIO_DIRECTION_OUTPUT = 0, AAUDIO_DIRECTION_INPUT = 1 };
+enum { AAUDIO_SESSION_ID_ALLOCATE = 0, AAUDIO_SESSION_ID_NONE = -1 };
 enum { FORMAT_I16 = 1, FORMAT_FLOAT = 2, FORMAT_I32 = 4 };
 enum { PATH_NONE = 0, PATH_CALLBACK = 1, PATH_READ = 2 };
 
@@ -64,6 +65,8 @@ static void *aaudio_handle;
 static atomic_bool enabled = 1;
 static _Atomic float gain = 2.0f;
 static atomic_int preset = 9; /* AAUDIO_INPUT_PRESET_UNPROCESSED */
+/* Opt-in: detach new AAudio input streams from session-based AudioEffect chains. */
+static atomic_bool bypass_session_effects;
 
 static atomic_ullong preset_calls;
 static atomic_ullong open_calls;
@@ -106,8 +109,29 @@ static atomic_int last_stream_sharing_mode = -2;
 static atomic_int last_stream_performance_mode = -2;
 static atomic_int last_stream_frames_per_burst = -2;
 static atomic_int last_stream_frames_per_callback = -2;
+static atomic_int last_requested_session_id = -2;
+static atomic_int last_applied_session_id = -2;
+static atomic_int last_session_direction = -2;
+static atomic_bool last_session_bypass_forced;
+static atomic_ullong direction_calls;
+static atomic_ullong session_id_calls;
+static atomic_ullong builder_delete_calls;
+
+#define MAX_TRACKED_BUILDERS 128
+typedef struct {
+   int used;
+   void *builder;
+   int direction;
+   int requested_session_id;
+   int applied_session_id;
+} BuilderState;
+static BuilderState builder_states[MAX_TRACKED_BUILDERS];
+static atomic_flag builder_state_lock = ATOMIC_FLAG_INIT;
 
 static void *orig_preset;
+static void *orig_direction;
+static void *orig_session_id;
+static void *orig_builder_delete;
 static void *orig_open;
 static void *orig_close;
 static void *orig_callback;
@@ -126,7 +150,7 @@ static int32_t (*get_performance_mode)(void *);
 static int32_t (*get_frames_per_burst)(void *);
 static int32_t (*get_frames_per_callback)(void *);
 
-static atomic_bool hooked_preset, hooked_open, hooked_close, hooked_callback, hooked_read;
+static atomic_bool hooked_preset, hooked_direction, hooked_session_id, hooked_builder_delete, hooked_open, hooked_close, hooked_callback, hooked_read;
 static _Atomic(Wrapped *) wrapper_list[MAX_TRACKED_WRAPPERS];
 static atomic_uint wrapper_count;
 static StreamContext stream_contexts[MAX_TRACKED_STREAMS];
@@ -345,9 +369,101 @@ static void register_stream_context(void *stream, size_t copy_bytes) {
    atomic_flag_clear_explicit(&stream_context_lock, memory_order_release);
 }
 
+/* Builder metadata is tracked outside the audio callback to target input streams only. */
+static void lock_builder_states(void) {
+   while (atomic_flag_test_and_set_explicit(&builder_state_lock, memory_order_acquire)) { }
+}
+static void unlock_builder_states(void) {
+   atomic_flag_clear_explicit(&builder_state_lock, memory_order_release);
+}
+static BuilderState *find_builder_state_locked(void *builder, int create) {
+   BuilderState *empty = NULL;
+   for (unsigned i = 0; i < MAX_TRACKED_BUILDERS; i++) {
+      BuilderState *state = &builder_states[i];
+      if (state->used && state->builder == builder) return state;
+      if (!state->used && empty == NULL) empty = state;
+   }
+   if (!create || empty == NULL) return NULL;
+   empty->used = 1;
+   empty->builder = builder;
+   empty->direction = -2;
+   empty->requested_session_id = -2;
+   empty->applied_session_id = -2;
+   return empty;
+}
+static void update_builder_direction(void *builder, int direction) {
+   lock_builder_states();
+   BuilderState *state = find_builder_state_locked(builder, 1);
+   if (state) state->direction = direction;
+   unlock_builder_states();
+}
+static void update_builder_session(void *builder, int requested, int applied) {
+   lock_builder_states();
+   BuilderState *state = find_builder_state_locked(builder, 1);
+   if (state) {
+      state->requested_session_id = requested;
+      state->applied_session_id = applied;
+   }
+   unlock_builder_states();
+}
+static int read_builder_state(void *builder, BuilderState *out) {
+   int found = 0;
+   lock_builder_states();
+   BuilderState *state = find_builder_state_locked(builder, 0);
+   if (state) { *out = *state; found = 1; }
+   unlock_builder_states();
+   return found;
+}
+static void clear_builder_state(void *builder) {
+   lock_builder_states();
+   BuilderState *state = find_builder_state_locked(builder, 0);
+   if (state) memset(state, 0, sizeof *state);
+   unlock_builder_states();
+}
+
+/* AAudio direction defaults to output; only explicitly input builders are altered. */
+static void detour_direction(void *builder, int32_t direction) {
+   void (*orig)(void *, int32_t) = (void (*)(void *, int32_t))orig_direction;
+   atomic_fetch_add(&direction_calls, 1);
+   update_builder_direction(builder, direction);
+   orig(builder, direction);
+}
+
+/* AAUDIO_SESSION_ID_NONE prevents AudioEffect session processors attaching to this stream. */
+static void detour_session_id(void *builder, int32_t wanted) {
+   void (*orig)(void *, int32_t) = (void (*)(void *, int32_t))orig_session_id;
+   atomic_fetch_add(&session_id_calls, 1);
+   BuilderState state = {0};
+   int known = read_builder_state(builder, &state);
+   int32_t applied = wanted;
+   if (atomic_load(&bypass_session_effects) && known && state.direction == AAUDIO_DIRECTION_INPUT) {
+      applied = AAUDIO_SESSION_ID_NONE;
+   }
+   update_builder_session(builder, wanted, applied);
+   orig(builder, applied);
+}
+
+static void detour_builder_delete(void *builder) {
+   void (*orig)(void *) = (void (*)(void *))orig_builder_delete;
+   atomic_fetch_add(&builder_delete_calls, 1);
+   clear_builder_state(builder);
+   orig(builder);
+}
+
 /* Capture the configuration actually reported by each opened AAudio input stream. */
 static int32_t detour_open_stream(void *builder, void **stream_out) {
    int32_t (*orig)(void *, void **) = (int32_t (*)(void *, void **))orig_open;
+   BuilderState builder_state = {0};
+   int have_builder_state = read_builder_state(builder, &builder_state);
+   int force_no_session = atomic_load(&bypass_session_effects) && have_builder_state &&
+      builder_state.direction == AAUDIO_DIRECTION_INPUT;
+   if (force_no_session && orig_session_id != NULL) {
+      void (*set_session)(void *, int32_t) = (void (*)(void *, int32_t))orig_session_id;
+      /* Re-apply immediately before open in case Phoenix set its session before direction. */
+      set_session(builder, AAUDIO_SESSION_ID_NONE);
+      builder_state.applied_session_id = AAUDIO_SESSION_ID_NONE;
+      update_builder_session(builder, builder_state.requested_session_id, AAUDIO_SESSION_ID_NONE);
+   }
    int32_t result = orig(builder, stream_out);
    atomic_fetch_add(&open_calls, 1);
    if (result == 0 && stream_out != NULL && *stream_out != NULL && get_direction &&
@@ -357,7 +473,13 @@ static int32_t detour_open_stream(void *builder, void **stream_out) {
       atomic_store(&last_actual_preset, actual);
       atomic_store(&last_stream_sample_rate, get_sample_rate ? get_sample_rate(*stream_out) : -2);
       atomic_store(&last_stream_device_id, get_device_id ? get_device_id(*stream_out) : -2);
-      atomic_store(&last_stream_session_id, get_session_id ? get_session_id(*stream_out) : -2);
+      int32_t actual_session = get_session_id ? get_session_id(*stream_out) : -2;
+      atomic_store(&last_stream_session_id, actual_session);
+      atomic_store(&last_session_direction, AAUDIO_DIRECTION_INPUT);
+      atomic_store(&last_requested_session_id, have_builder_state ? builder_state.requested_session_id : -2);
+      atomic_store(&last_applied_session_id, force_no_session ? AAUDIO_SESSION_ID_NONE :
+                   (have_builder_state && builder_state.applied_session_id != -2 ? builder_state.applied_session_id : AAUDIO_SESSION_ID_NONE));
+      atomic_store(&last_session_bypass_forced, force_no_session && orig_session_id != NULL);
       atomic_store(&last_stream_sharing_mode, get_sharing_mode ? get_sharing_mode(*stream_out) : -2);
       atomic_store(&last_stream_performance_mode, get_performance_mode ? get_performance_mode(*stream_out) : -2);
       atomic_store(&last_stream_frames_per_burst, get_frames_per_burst ? get_frames_per_burst(*stream_out) : -2);
@@ -484,6 +606,9 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
    api = *given;
    atomic_store(&have_api, 1);
    atomic_store(&hooked_preset, 0);
+   atomic_store(&hooked_direction, 0);
+   atomic_store(&hooked_session_id, 0);
+   atomic_store(&hooked_builder_delete, 0);
    atomic_store(&hooked_open, 0);
    atomic_store(&hooked_close, 0);
    atomic_store(&hooked_callback, 0);
@@ -513,6 +638,15 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
    atomic_store(&last_stream_performance_mode, -2);
    atomic_store(&last_stream_frames_per_burst, -2);
    atomic_store(&last_stream_frames_per_callback, -2);
+   atomic_store(&last_requested_session_id, -2);
+   atomic_store(&last_applied_session_id, -2);
+   atomic_store(&last_session_direction, -2);
+   atomic_store(&last_session_bypass_forced, 0);
+   atomic_store(&direction_calls, 0);
+   atomic_store(&session_id_calls, 0);
+   atomic_store(&builder_delete_calls, 0);
+   memset(builder_states, 0, sizeof builder_states);
+   atomic_flag_clear(&builder_state_lock);
    atomic_store(&last_peak_before_milli, 0);
    atomic_store(&last_peak_after_milli, 0);
    atomic_store(&last_rms_before_milli, 0);
@@ -558,9 +692,16 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
    }
 
    atomic_store(&enabled, 1);
+   atomic_store(&bypass_session_effects, 0);
    int ok = 0;
    ok += install(aaudio_handle, "AAudioStreamBuilder_setInputPreset", (void *)detour_preset,
                  &orig_preset, &hooked_preset) == 0;
+   ok += install(aaudio_handle, "AAudioStreamBuilder_setDirection", (void *)detour_direction,
+                 &orig_direction, &hooked_direction) == 0;
+   ok += install(aaudio_handle, "AAudioStreamBuilder_setSessionId", (void *)detour_session_id,
+                 &orig_session_id, &hooked_session_id) == 0;
+   ok += install(aaudio_handle, "AAudioStreamBuilder_delete", (void *)detour_builder_delete,
+                 &orig_builder_delete, &hooked_builder_delete) == 0;
    ok += install(aaudio_handle, "AAudioStreamBuilder_openStream", (void *)detour_open_stream,
                  &orig_open, &hooked_open) == 0;
    ok += install(aaudio_handle, "AAudioStream_close", (void *)detour_close_stream,
@@ -569,13 +710,14 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
                  &orig_callback, &hooked_callback) == 0;
    ok += install(aaudio_handle, "AAudioStream_read", (void *)detour_read,
                  &orig_read, &hooked_read) == 0;
-   say(LOG_INFO, "%d of 5 AAudio hooks installed", ok);
+   say(LOG_INFO, "%d of 8 AAudio hooks installed", ok);
    return ok > 0 ? 0 : 3;
 }
 
 EXPORT void sunbird_native_unload(void) {
    /* Sunbird detaches our hooks after this callback; streams already in flight go quiet. */
    atomic_store(&enabled, 0);
+   atomic_store(&bypass_session_effects, 0);
 }
 
 /* Reads key=value pairs (enabled, gain, preset), separated by whitespace or commas. */
@@ -607,6 +749,10 @@ static void parse(const char *text) {
       } else if (strcmp(key, "preset") == 0) {
          long v = strtol(value, &end, 10);
          if (end != value && *end == '\0' && v >= 1 && v <= 10) atomic_store(&preset, (int)v);
+      } else if (strcmp(key, "bypass_session_effects") == 0) {
+         if (strcmp(value, "0") == 0 || strcmp(value, "1") == 0) {
+            atomic_store(&bypass_session_effects, value[0] == '1');
+         }
       }
    }
 }
@@ -622,9 +768,10 @@ EXPORT void rawvoice_configure(const uint8_t *arg, size_t len, Reply reply, void
    text[n] = 0;
    parse(text);
 
-   char out[128];
-   snprintf(out, sizeof out, "enabled=%d gain=%g preset=%d",
-            atomic_load(&enabled) ? 1 : 0, (double)atomic_load(&gain), atomic_load(&preset));
+   char out[192];
+   snprintf(out, sizeof out, "enabled=%d gain=%g preset=%d bypass_session_effects=%d",
+            atomic_load(&enabled) ? 1 : 0, (double)atomic_load(&gain), atomic_load(&preset),
+            atomic_load(&bypass_session_effects) ? 1 : 0);
    answer(reply, slot, out);
 }
 
@@ -835,13 +982,14 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
    const int session_id = atomic_load(&last_stream_session_id);
    android_framework_diagnostics(android_info, sizeof android_info, session_id);
 
-   char out[3200];
+   char out[3800];
    snprintf(out, sizeof out,
-            "hooks: preset=%d open=%d close=%d callback=%d read=%d | "
-            "calls: preset=%llu open=%llu close=%llu callback=%llu read=%llu | "
-            "config: enabled=%d gain=%g preset=%d | "
+            "hooks: preset=%d direction=%d session_id=%d builder_delete=%d open=%d close=%d callback=%d read=%d | "
+            "calls: preset=%llu direction=%llu session_id=%llu builder_delete=%llu open=%llu close=%llu callback=%llu read=%llu | "
+            "config: enabled=%d gain=%g preset=%d bypass_session_effects=%d | "
             "input_streams=%llu | "
             "stream: sample_rate=%d device_id=%d session_id=%d sharing_mode=%d performance_mode=%d frames_per_burst=%d frames_per_callback=%d | "
+            "session_control: bypass=%d direction=%d requested=%d applied=%d actual=%d forced=%d | "
             "%s | AAudio input buffers=%llu | "
             "boosted=%llu | changed_buffers=%llu changed_samples=%llu processed_samples=%llu nonzero_samples=%llu callback_copy_bypassed=%llu | "
             "preset_applied=%d actual_input_preset=%d | "
@@ -850,11 +998,17 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
             "rms_before_micro=%d rms_after_micro=%d | "
             "max_levels=since_load peak_before_micro=%d peak_after_micro=%d rms_before_micro=%d rms_after_micro=%d",
             atomic_load(&hooked_preset) ? 1 : 0,
+            atomic_load(&hooked_direction) ? 1 : 0,
+            atomic_load(&hooked_session_id) ? 1 : 0,
+            atomic_load(&hooked_builder_delete) ? 1 : 0,
             atomic_load(&hooked_open) ? 1 : 0,
             atomic_load(&hooked_close) ? 1 : 0,
             atomic_load(&hooked_callback) ? 1 : 0,
             atomic_load(&hooked_read) ? 1 : 0,
             atomic_load(&preset_calls),
+            atomic_load(&direction_calls),
+            atomic_load(&session_id_calls),
+            atomic_load(&builder_delete_calls),
             atomic_load(&open_calls),
             atomic_load(&close_calls),
             atomic_load(&callback_calls),
@@ -862,6 +1016,7 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
             atomic_load(&enabled) ? 1 : 0,
             (double)atomic_load(&gain),
             atomic_load(&preset),
+            atomic_load(&bypass_session_effects) ? 1 : 0,
             atomic_load(&input_streams),
             atomic_load(&last_stream_sample_rate),
             atomic_load(&last_stream_device_id),
@@ -870,6 +1025,12 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
             atomic_load(&last_stream_performance_mode),
             atomic_load(&last_stream_frames_per_burst),
             atomic_load(&last_stream_frames_per_callback),
+            atomic_load(&bypass_session_effects) ? 1 : 0,
+            atomic_load(&last_session_direction),
+            atomic_load(&last_requested_session_id),
+            atomic_load(&last_applied_session_id),
+            atomic_load(&last_stream_session_id),
+            atomic_load(&last_session_bypass_forced) ? 1 : 0,
             android_info,
             atomic_load(&input_buffers),
             atomic_load(&boosted_buffers),
