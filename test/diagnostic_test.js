@@ -6,7 +6,7 @@ const source = fs.readFileSync("plugin/raw-voice-native.js.in", "utf8");
 
 // Sunbird JavaScript plugin permissions are whitespace-separated. Keep this
 // header comma-free: "native," is parsed as an invalid permission token.
-assert.match(source, /^\/\/ @version 1\.3\.1$/m);
+assert.match(source, /^\/\/ @version 1\.3\.2$/m);
 assert.match(source, /^\/\/ @permissions native hooks$/m);
 assert.doesNotMatch(source, /^\/\/ @permissions .*[,]/m);
 assert.match(source, /title: "Bypass session-based audio effects"/);

@@ -1,5 +1,5 @@
 // @description Requests unprocessed AAudio input, boosts samples, and can bypass session-attached Android audio effects
-// @version 1.4.0
+// @version 1.3.2
 // @author oliefirov
 // @permissions native hooks
 // @platform android-arm64

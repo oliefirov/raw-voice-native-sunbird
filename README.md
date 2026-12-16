@@ -1,20 +1,20 @@
 # Raw Voice Native
 
-Raw Voice Native is a Sunbird plugin for Android arm64. It requests Android's AAudio **Unprocessed** microphone preset, applies configurable microphone gain, and bypasses session-attached Android audio effects on input streams.
+Raw Voice Native is a Sunbird plugin for Android arm64. It requests AAudio's **Unprocessed** input preset, applies configurable microphone gain, and bypasses Android audio effects attached to the AAudio input session.
 
 ## Settings
 
-- **Raw microphone** — enables the selected input preset and microphone gain.
+- **Raw microphone** — enables or disables preset and gain processing.
 - **Microphone preset** — Unprocessed (default), Generic, or Voice recognition.
-- **Volume boost** — 1× to 64×. The default is 2×; higher gain can clip or amplify background noise.
-- **Bypass session-based audio effects** — **on by default**. New AAudio input streams use `AAUDIO_SESSION_ID_NONE` (`-1`), preventing Android effects attached by session, including session-based Acoustic Echo Cancellation, from attaching to that stream. Turn it off to restore Phoenix's requested session. This can reduce echo cancellation during live calls.
-- **Show status / diagnose** — displays and can copy hook status, stream details, and before/after audio levels.
+- **Volume boost** — 1×–64× (default 2×). Higher values can clip audio and amplify background noise.
+- **Bypass session-based audio effects** — enabled by default. New input streams use `AAUDIO_SESSION_ID_NONE` (`-1`), preventing session-attached effects such as AEC from attaching. This can reduce echo cancellation during live calls.
+- **Show status / diagnose** — displays hook, stream, bypass, and audio-level diagnostics; the report can be copied.
 
-Settings affect newly opened AAudio input streams. Stop and restart the recording after changing them.
+Changes apply to newly opened AAudio input streams. Stop and restart recording after changing settings.
 
-## Compatibility and limitations
+## Requirements and limitations
 
-- Requires Sunbird on Android arm64 and the plugin's `native` and `hooks` permissions.
-- Hooks AAudio input only. It does not intercept Java `AudioRecord`, `MediaRecorder`, or capture paths that do not use AAudio.
-- Session bypass prevents session-attached Android effects from attaching through the stream's session ID. It does not disable vendor audio-HAL processing or DSP applied later by Phoenix.
-- The diagnostic levels describe audio at the plugin's AAudio hook, not the final encoded voice message.
+- Sunbird on Android arm64; grant the plugin's `native` and `hooks` permissions.
+- Only AAudio capture is modified. Java `AudioRecord`, `MediaRecorder`, and other capture paths are not intercepted.
+- Session bypass does not disable vendor audio-HAL processing or DSP applied later by Phoenix.
+- Diagnostic levels are measured at the plugin hook, not on the final encoded voice message.
