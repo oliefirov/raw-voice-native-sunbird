@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the audio logic on the host
+        run: |
+          gcc -shared -fPIC -o test/libaaudio.so test/fake_aaudio.c
+          gcc -std=c11 -Wall -Wextra -O2 -fPIC -shared -o /tmp/libraw_voice_native.so native/raw_voice.c -lm -ldl
+          gcc -std=c11 -Wall -Wextra -o test/runtest test/test.c -ldl -lm
+          LD_LIBRARY_PATH=test test/runtest
+
+      - name: Build for Android arm64
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$BIN/aarch64-linux-android24-clang" -std=c11 -O2 -fPIC -shared -fvisibility=hidden \
+            -Wall -Wextra -Wl,-z,max-page-size=16384 \
+            -o libraw_voice_native.so native/raw_voice.c -lm -ldl
+          "$BIN/llvm-strip" --strip-unneeded libraw_voice_native.so
+          file libraw_voice_native.so
+          nm -D --defined-only libraw_voice_native.so | grep -E "sunbird_native_init|rawvoice_"
+
+      - name: Write the plugin with this build's address and hash
+        run: |
+          SHA=$(sha256sum libraw_voice_native.so | cut -d' ' -f1)
+          URL="https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/libraw_voice_native.so"
+          sed -e "s|@LIB_URL@|$URL|" -e "s|@LIB_SHA256@|$SHA|" plugin/raw-voice-native.js.in > raw-voice-native.js
+          echo "sha256: $SHA"
+          grep -n "LIB_" raw-voice-native.js
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw-voice-native
+          path: |
+            libraw_voice_native.so
+            raw-voice-native.js
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            libraw_voice_native.so
+            raw-voice-native.js
