@@ -1,0 +1,82 @@
+// @description Records Discord voice messages without noise cancellation, with an optional volume boost
+// @version 0.1.0
+// @author raw-voice
+// @permissions native
+// @platform android-arm64
+"use strict";
+(() => {
+  const LIB_URL = "@LIB_URL@";
+  const LIB_SHA256 = "@LIB_SHA256@";
+
+  let lib = null;
+
+  const settings = phoenix.settings.define({
+    enabled: {
+      type: "switch",
+      title: "Raw microphone",
+      description: "Asks Android for unprocessed microphone audio. Applies to recordings you start afterwards.",
+      default: true,
+      onChange: () => apply(),
+    },
+    source: {
+      type: "select",
+      title: "Microphone source",
+      description: "If recording fails to start, try Generic microphone.",
+      options: [
+        { value: "9", label: "Unprocessed (recommended)" },
+        { value: "1", label: "Generic microphone" },
+        { value: "6", label: "Voice recognition" },
+      ],
+      default: "9",
+      onChange: () => apply(),
+    },
+    gain: {
+      type: "number",
+      title: "Volume boost",
+      description: "1 is unchanged, 2 is about +6 dB. Also affects voice calls. Press the go key to save.",
+      default: 2,
+      onChange: () => apply(),
+    },
+    status: {
+      type: "button",
+      title: "Show status",
+      onPress() {
+        if (lib === null) {
+          phoenix.ui.toast("raw-voice: the native library is not loaded");
+          return;
+        }
+        const text = phoenix.native.call(lib, "rawvoice_status") || "no answer";
+        phoenix.log.info(`[raw-voice] ${text}`);
+        phoenix.ui.toast(text);
+      },
+    },
+  });
+
+  const apply = () => {
+    if (lib === null) return;
+    const gain = Number(settings.gain);
+    const safe = Number.isFinite(gain) && gain > 0 ? gain : 2;
+    const reply = phoenix.native.call(
+      lib,
+      "rawvoice_configure",
+      `enabled=${settings.enabled ? 1 : 0} gain=${safe} preset=${settings.source}`
+    );
+    phoenix.log.info(`[raw-voice] settings applied: ${reply}`);
+  };
+
+  if (!phoenix.native) {
+    phoenix.log.warn("[raw-voice] waiting for you to accept the native library");
+    return;
+  }
+
+  phoenix.native
+    .load(LIB_URL, LIB_SHA256)
+    .then((id) => {
+      lib = id;
+      phoenix.log.info("[raw-voice] native library loaded");
+      apply();
+    })
+    .catch((err) => {
+      phoenix.log.error("[raw-voice] could not load the native library:", String(err));
+    });
+})();

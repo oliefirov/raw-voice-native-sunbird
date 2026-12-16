@@ -1,0 +1,122 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+   uint32_t version;
+   size_t context;
+   void (*log)(size_t, uint32_t, const uint8_t *, size_t);
+   int32_t (*hook)(size_t, void *, void *, void **);
+   int32_t (*unhook)(size_t, void *);
+} Api;
+typedef void (*Reply)(void *, const uint8_t *, size_t);
+typedef int32_t (*DataCallback)(void *, void *, void *, int32_t);
+typedef struct { int32_t direction, format, channels; } Stream;
+
+#define MAX 8
+static struct { void *target, *detour; } hooks[MAX];
+static int nhooks;
+static char reply_buf[300];
+static int failures;
+
+static void fake_log(size_t c, uint32_t l, const uint8_t *t, size_t n) { (void)c; printf("  [log %u] %.*s\n", l, (int)n, t); }
+static int32_t fake_hook(size_t c, void *target, void *detour, void **orig) { (void)c; hooks[nhooks].target = target; hooks[nhooks].detour = detour; nhooks++; *orig = target; return 0; }
+static int32_t fake_unhook(size_t c, void *t) { (void)c; (void)t; return 0; }
+static void fake_reply(void *slot, const uint8_t *b, size_t n) { (void)slot; memcpy(reply_buf, b, n); reply_buf[n] = 0; }
+
+static void *detour_of(void *lib, const char *name) {
+   void *t = dlsym(lib, name);
+   for (int i = 0; i < nhooks; i++) if (hooks[i].target == t) return hooks[i].detour;
+   return NULL;
+}
+static void check(int ok, const char *what) { printf("%s %s\n", ok ? "PASS" : "FAIL", what); if (!ok) failures++; }
+static int near(float a, float b) { return fabsf(a - b) < 0.002f; }
+
+static float seen[4];
+static int32_t app_cb(void *s, void *u, void *audio, int32_t frames) { (void)s; (void)u; memcpy(seen, audio, sizeof(float) * frames); return 0; }
+static int16_t seen16[2];
+static int32_t app_cb16(void *s, void *u, void *audio, int32_t frames) { (void)s; (void)u; memcpy(seen16, audio, sizeof(int16_t) * frames); return 0; }
+
+int main(void) {
+   void *aaudio = dlopen("libaaudio.so", RTLD_NOW | RTLD_GLOBAL);
+   void *lib = dlopen("/tmp/libraw_voice_native.so", RTLD_NOW);
+   if (!aaudio || !lib) { printf("load failed: %s\n", dlerror()); return 1; }
+   Api api = {1, 7, fake_log, fake_hook, fake_unhook};
+   int32_t (*init)(const Api *) = dlsym(lib, "sunbird_native_init");
+   void (*unload)(void) = dlsym(lib, "sunbird_native_unload");
+   void (*configure)(const uint8_t *, size_t, Reply, void *) = dlsym(lib, "rawvoice_configure");
+   void (*status)(const uint8_t *, size_t, Reply, void *) = dlsym(lib, "rawvoice_status");
+   int32_t *last_preset = dlsym(aaudio, "fake_last_preset");
+   float *read_value = dlsym(aaudio, "fake_read_value");
+
+   check(init(&api) == 0 && nhooks == 3, "init installs 3 hooks");
+   Api bad = {2, 0, 0, 0, 0};
+   check(init(&bad) == 1, "init refuses an unknown ABI version");
+
+   int32_t (*preset)(void *, int32_t) = detour_of(aaudio, "AAudioStreamBuilder_setInputPreset");
+   void (*setcb)(void *, DataCallback, void *) = detour_of(aaudio, "AAudioStreamBuilder_setDataCallback");
+   int32_t (*rd)(void *, void *, int32_t, int64_t) = detour_of(aaudio, "AAudioStream_read");
+
+   configure((const uint8_t *)"enabled=1 gain=2 preset=9", 25, fake_reply, NULL);
+   printf("  config reply: %s\n", reply_buf);
+   preset(NULL, 7);
+   check(*last_preset == 9, "preset 7 becomes 9");
+
+   Stream in = {1, 2, 1}, out = {0, 2, 1}, in16 = {1, 1, 1};
+   float buf[4] = {0.1f, 0.4f, -0.5f, 0.9f};
+   setcb(NULL, app_cb, NULL);
+   DataCallback tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
+   void *wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
+   check(tramp != NULL && tramp != app_cb && wrapped != NULL, "callback is wrapped");
+   tramp(&in, wrapped, buf, 4);
+   check(near(seen[0], 0.2f) && near(seen[1], 0.7848f) && near(seen[2], -0.9046f) && near(seen[3], 0.9980f), "float input boosted with soft limit");
+   float quiet[4] = {0.1f, 0.4f, -0.5f, 0.9f};
+   tramp(&out, wrapped, quiet, 4);
+   check(near(seen[1], 0.4f) && near(seen[3], 0.9f), "output stream untouched");
+
+   int16_t s16[2] = {8000, -8000};
+   setcb(NULL, (DataCallback)app_cb16, NULL);
+   tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
+   wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
+   tramp(&in16, wrapped, s16, 2);
+   check(abs(seen16[0] - 15985) < 40 && abs(seen16[1] + 15985) < 40, "int16 input boosted");
+
+   float rbuf[3];
+   *read_value = 0.25f;
+   int32_t n = rd(&in, rbuf, 3, 0);
+   check(n == 3 && near(rbuf[0], 0.5f) && near(rbuf[2], 0.5f), "blocking read boosted");
+
+   configure((const uint8_t *)"gain=-1", 7, fake_reply, NULL);
+   check(strstr(reply_buf, "gain=2 ") != NULL, "negative gain ignored");
+   configure((const uint8_t *)"gain=abc", 8, fake_reply, NULL);
+   check(strstr(reply_buf, "gain=2 ") != NULL, "non-numeric gain ignored");
+   configure((const uint8_t *)"gain=100", 8, fake_reply, NULL);
+   check(strstr(reply_buf, "gain=2 ") != NULL, "gain above 64 ignored");
+   configure((const uint8_t *)"gain=1", 6, fake_reply, NULL);
+   float same[2] = {0.3f, -0.3f};
+   tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
+   setcb(NULL, app_cb, NULL);
+   tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
+   wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
+   tramp(&in, wrapped, same, 2);
+   check(near(seen[0], 0.3f), "gain 1 leaves samples alone");
+
+   configure((const uint8_t *)"enabled=0 gain=4", 16, fake_reply, NULL);
+   preset(NULL, 7);
+   check(*last_preset == 7, "disabled: preset passes through");
+   tramp(&in, wrapped, same, 2);
+   check(near(seen[0], 0.3f), "disabled: no boost");
+
+   status(NULL, 0, fake_reply, NULL);
+   printf("  status: %s\n", reply_buf);
+   check(strstr(reply_buf, "preset=1 callback=1 read=1") != NULL, "status shows all hooks");
+   unload();
+   configure(NULL, 0, fake_reply, NULL);
+   check(strstr(reply_buf, "enabled=0") != NULL, "unload turns it off");
+   printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);
+   return failures != 0;
+}
