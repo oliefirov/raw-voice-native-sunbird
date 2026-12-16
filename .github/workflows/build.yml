@@ -31,7 +31,8 @@ jobs:
           file libraw_voice_native.so
           nm -D --defined-only libraw_voice_native.so | grep -E "sunbird_native_init|rawvoice_"
 
-      - name: Write the plugin with this build's address and hash
+      - name: Render installable plugin for tagged releases
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           SHA=$(sha256sum libraw_voice_native.so | cut -d' ' -f1)
           URL="https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/libraw_voice_native.so"
@@ -39,12 +40,17 @@ jobs:
           echo "sha256: $SHA"
           grep -n "LIB_" raw-voice-native.js
 
+      - name: Explain branch-build artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: echo "Branch build completed for validation. A tagged release is required to generate the installable JS file with a valid release URL."
+
       - uses: actions/upload-artifact@v4
         with:
           name: raw-voice-native
           path: |
             libraw_voice_native.so
             raw-voice-native.js
+          if-no-files-found: warn
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/')
