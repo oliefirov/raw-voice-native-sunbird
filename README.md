@@ -3,8 +3,9 @@
 A Sunbird native plugin for Android arm64. It requests Android's **AAudio** `UNPROCESSED` input
 preset and can boost samples delivered by AAudio input callbacks or blocking reads. It preallocates
 a per-stream copy for callback input, so it does not modify AAudio's original input buffer. Version
-0.6 adds stream-context recycling on close; version 0.5 added safe callback copies; version 0.4 added
-opened-stream preset verification and before/after sample level measurements.
+0.6 adds stream-context recycling on close; version 0.6.1 fixes diagnostic counter parsing, adds micro-scale
+level precision and loudest-buffer measurements since plugin load, and reports total/non-zero sample counts.
+Version 0.5 added safe callback copies; version 0.4 added opened-stream preset verification and before/after sample levels.
 
 ## Important limitation
 
@@ -26,14 +27,14 @@ also be controlled separately by the app, Android, or the device manufacturer.
   sample boosting.
 - **Microphone preset**: Unprocessed (`9`), Generic (`1`), or Voice recognition (`6`).
 - **Volume boost**: `1` leaves samples unchanged; `2` is roughly +6 dB before a soft limiter.
-- **Show status / diagnose**: opens a scrollable native report with hook counts, opened-stream input preset, changed-sample counts, and peak/RMS levels immediately before and after the gain stage. The report can be copied to the clipboard; it is not shown in a short toast.
+- **Show status / diagnose**: opens a scrollable native report with hook counts, opened-stream input preset, changed-sample counts, processed/non-zero sample totals, precise peak/RMS values for the last buffer, and the loudest-buffer peak/RMS since plugin load. The report can be copied to the clipboard; it is not shown in a short toast.
 
 Settings apply to streams created after the change. Stop and start the recording or call before
 checking the counters. Do not leave the boost enabled for calls unless that is what you intend.
 
 ## Build and install
 
-1. Push a version tag such as `v0.6.0`. The GitHub Actions workflow builds `libraw_voice_native.so`
+1. Push a version tag such as `v0.6.1`. The GitHub Actions workflow builds `libraw_voice_native.so`
    for Android arm64, renders `raw-voice-native.js` with that release's URL and SHA-256, and attaches
    both files to the release.
 2. Install **`raw-voice-native.js`** in Sunbird → Settings → Sunbird → Plugins. The `.js.in` file in

@@ -80,6 +80,18 @@ static atomic_int last_peak_before_milli;
 static atomic_int last_peak_after_milli;
 static atomic_int last_rms_before_milli;
 static atomic_int last_rms_after_milli;
+/* Micro-scale values retain useful detail for quiet microphone signals. */
+static atomic_int last_peak_before_micro;
+static atomic_int last_peak_after_micro;
+static atomic_int last_rms_before_micro;
+static atomic_int last_rms_after_micro;
+/* Loudest single buffer observed since native initialization. */
+static atomic_int max_peak_before_micro;
+static atomic_int max_peak_after_micro;
+static atomic_int max_rms_before_micro;
+static atomic_int max_rms_after_micro;
+static atomic_ullong processed_samples;
+static atomic_ullong nonzero_samples;
 static atomic_int last_format;
 static atomic_int last_channels;
 static atomic_int last_path;
@@ -126,6 +138,12 @@ static float shape(float x) {
    return x < 0.0f ? -y : y;
 }
 
+static void update_atomic_max(atomic_int *target, int value) {
+   int current = atomic_load(target);
+   while (value > current &&
+          !atomic_compare_exchange_weak(target, &current, value)) { }
+}
+
 static void boost(void *stream, void *data, int32_t frames, int path) {
    if (frames <= 0 || data == NULL || !get_direction || !get_format || !get_channels) return;
    if (get_direction(stream) != AAUDIO_DIRECTION_INPUT) return;
@@ -149,6 +167,7 @@ static void boost(void *stream, void *data, int32_t frames, int path) {
    float peak_before = 0.0f;
    float peak_after = 0.0f;
    uint64_t changed = 0;
+   uint64_t nonzero = 0;
 
    if (format == FORMAT_FLOAT) {
       float *samples = data;
@@ -157,6 +176,7 @@ static void boost(void *stream, void *data, int32_t frames, int path) {
          float after = apply_gain && g != 1.0f ? shape(before * g) : before;
          float abs_before = fabsf(before);
          float abs_after = fabsf(after);
+         if (before != 0.0f) nonzero++;
          if (abs_before > peak_before) peak_before = abs_before;
          if (abs_after > peak_after) peak_after = abs_after;
          sum_sq_before += (double)before * before;
@@ -177,6 +197,7 @@ static void boost(void *stream, void *data, int32_t frames, int path) {
          float after = (float)result / 32768.0f;
          float abs_before = fabsf(before);
          float abs_after = fabsf(after);
+         if (original != 0) nonzero++;
          if (abs_before > peak_before) peak_before = abs_before;
          if (abs_after > peak_after) peak_after = abs_after;
          sum_sq_before += (double)before * before;
@@ -197,6 +218,7 @@ static void boost(void *stream, void *data, int32_t frames, int path) {
          float after = (float)((double)result / 2147483648.0);
          float abs_before = fabsf(before);
          float abs_after = fabsf(after);
+         if (original != 0) nonzero++;
          if (abs_before > peak_before) peak_before = abs_before;
          if (abs_after > peak_after) peak_after = abs_after;
          sum_sq_before += (double)before * before;
@@ -210,10 +232,24 @@ static void boost(void *stream, void *data, int32_t frames, int path) {
 
    float rms_before = count ? sqrtf((float)(sum_sq_before / (double)count)) : 0.0f;
    float rms_after = count ? sqrtf((float)(sum_sq_after / (double)count)) : 0.0f;
+   int peak_before_micro = (int)lrintf(peak_before * 1000000.0f);
+   int peak_after_micro = (int)lrintf(peak_after * 1000000.0f);
+   int rms_before_micro = (int)lrintf(rms_before * 1000000.0f);
+   int rms_after_micro = (int)lrintf(rms_after * 1000000.0f);
    atomic_store(&last_peak_before_milli, (int)lrintf(peak_before * 1000.0f));
    atomic_store(&last_peak_after_milli, (int)lrintf(peak_after * 1000.0f));
    atomic_store(&last_rms_before_milli, (int)lrintf(rms_before * 1000.0f));
    atomic_store(&last_rms_after_milli, (int)lrintf(rms_after * 1000.0f));
+   atomic_store(&last_peak_before_micro, peak_before_micro);
+   atomic_store(&last_peak_after_micro, peak_after_micro);
+   atomic_store(&last_rms_before_micro, rms_before_micro);
+   atomic_store(&last_rms_after_micro, rms_after_micro);
+   update_atomic_max(&max_peak_before_micro, peak_before_micro);
+   update_atomic_max(&max_peak_after_micro, peak_after_micro);
+   update_atomic_max(&max_rms_before_micro, rms_before_micro);
+   update_atomic_max(&max_rms_after_micro, rms_after_micro);
+   atomic_fetch_add(&processed_samples, count);
+   atomic_fetch_add(&nonzero_samples, nonzero);
 
    if (apply_gain && g != 1.0f) atomic_fetch_add(&boosted_buffers, 1);
    if (changed > 0) {
@@ -424,7 +460,39 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
    atomic_store(&have_api, 1);
    atomic_store(&hooked_preset, 0);
    atomic_store(&hooked_open, 0);
+   atomic_store(&hooked_close, 0);
+   atomic_store(&hooked_callback, 0);
+   atomic_store(&hooked_read, 0);
    atomic_store(&last_actual_preset, -1);
+   atomic_store(&preset_calls, 0);
+   atomic_store(&open_calls, 0);
+   atomic_store(&close_calls, 0);
+   atomic_store(&input_streams, 0);
+   atomic_store(&callback_calls, 0);
+   atomic_store(&read_calls, 0);
+   atomic_store(&input_buffers, 0);
+   atomic_store(&boosted_buffers, 0);
+   atomic_store(&changed_buffers, 0);
+   atomic_store(&changed_samples, 0);
+   atomic_store(&processed_samples, 0);
+   atomic_store(&nonzero_samples, 0);
+   atomic_store(&callback_copy_bypassed, 0);
+   atomic_store(&last_requested_preset, 9);
+   atomic_store(&last_path, PATH_NONE);
+   atomic_store(&last_format, 0);
+   atomic_store(&last_channels, 0);
+   atomic_store(&last_peak_before_milli, 0);
+   atomic_store(&last_peak_after_milli, 0);
+   atomic_store(&last_rms_before_milli, 0);
+   atomic_store(&last_rms_after_milli, 0);
+   atomic_store(&last_peak_before_micro, 0);
+   atomic_store(&last_peak_after_micro, 0);
+   atomic_store(&last_rms_before_micro, 0);
+   atomic_store(&last_rms_after_micro, 0);
+   atomic_store(&max_peak_before_micro, 0);
+   atomic_store(&max_peak_after_micro, 0);
+   atomic_store(&max_rms_before_micro, 0);
+   atomic_store(&max_rms_after_micro, 0);
    atomic_store(&wrapper_count, 0);
    atomic_store(&stream_context_count, 0);
    atomic_store(&callback_copy_bypassed, 0);
@@ -531,15 +599,17 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
       default: break;
    }
 
-   char out[768];
+   char out[1400];
    snprintf(out, sizeof out,
             "hooks: preset=%d open=%d close=%d callback=%d read=%d | "
             "calls: preset=%llu open=%llu close=%llu callback=%llu read=%llu | "
-            "input_streams=%llu | AAudio input buffers=%llu | boosted=%llu "
-            "changed_buffers=%llu changed_samples=%llu callback_copy_bypassed=%llu | "
+            "input_streams=%llu | AAudio input buffers=%llu | "
+            "boosted=%llu | changed_buffers=%llu changed_samples=%llu processed_samples=%llu nonzero_samples=%llu callback_copy_bypassed=%llu | "
             "preset_applied=%d actual_input_preset=%d | "
             "last=%s format=%d channels=%d peak_before_milli=%d peak_after_milli=%d "
-            "rms_before_milli=%d rms_after_milli=%d",
+            "rms_before_milli=%d rms_after_milli=%d peak_before_micro=%d peak_after_micro=%d "
+            "rms_before_micro=%d rms_after_micro=%d | "
+            "max_levels=since_load peak_before_micro=%d peak_after_micro=%d rms_before_micro=%d rms_after_micro=%d",
             atomic_load(&hooked_preset) ? 1 : 0,
             atomic_load(&hooked_open) ? 1 : 0,
             atomic_load(&hooked_close) ? 1 : 0,
@@ -555,6 +625,8 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
             atomic_load(&boosted_buffers),
             atomic_load(&changed_buffers),
             atomic_load(&changed_samples),
+            atomic_load(&processed_samples),
+            atomic_load(&nonzero_samples),
             atomic_load(&callback_copy_bypassed),
             atomic_load(&last_requested_preset),
             atomic_load(&last_actual_preset),
@@ -564,6 +636,14 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
             atomic_load(&last_peak_before_milli),
             atomic_load(&last_peak_after_milli),
             atomic_load(&last_rms_before_milli),
-            atomic_load(&last_rms_after_milli));
+            atomic_load(&last_rms_after_milli),
+            atomic_load(&last_peak_before_micro),
+            atomic_load(&last_peak_after_micro),
+            atomic_load(&last_rms_before_micro),
+            atomic_load(&last_rms_after_micro),
+            atomic_load(&max_peak_before_micro),
+            atomic_load(&max_peak_after_micro),
+            atomic_load(&max_rms_before_micro),
+            atomic_load(&max_rms_after_micro));
    answer(reply, slot, out);
 }

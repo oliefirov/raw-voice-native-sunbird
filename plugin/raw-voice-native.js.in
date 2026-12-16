@@ -1,5 +1,5 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 0.6.0
+// @version 0.6.1
 // @author raw-voice
 // @permissions native
 // @platform android-arm64
@@ -91,7 +91,11 @@
     const calls = segments.find((part) => part.startsWith("calls:")) || "calls: unavailable";
     const inputPart = segments.find((part) => part.startsWith("AAudio input buffers=")) || "";
     const boostedPart = segments.find((part) => part.startsWith("boosted=")) || "";
+    const changedPart = segments.find((part) => part.startsWith("changed_buffers=")) || "";
+    // Older native builds grouped these keys into the same segment as boosted=.
+    const metricsPart = changedPart || boostedPart;
     const lastPart = segments.find((part) => part.startsWith("last=")) || "";
+    const maxPart = segments.find((part) => part.startsWith("max_levels=")) || "";
     const streamPart = segments.find((part) => part.startsWith("input_streams=")) || "";
     const presetPart = segments.find((part) => part.startsWith("preset_applied=")) || "";
 
@@ -121,16 +125,33 @@
     const lastPath = valueFrom(lastPart, "last");
     const format = numberFrom(lastPart, "format");
     const channels = numberFrom(lastPart, "channels");
-    const peakBefore = numberFrom(lastPart, "peak_before_milli");
-    const peakAfter = numberFrom(lastPart, "peak_after_milli");
-    const rmsBefore = numberFrom(lastPart, "rms_before_milli");
-    const rmsAfter = numberFrom(lastPart, "rms_after_milli");
-    const changedBuffers = numberFrom(segments.find((part) => part.startsWith("changed_buffers=")) || "", "changed_buffers");
-    const changedSamples = numberFrom(segments.find((part) => part.startsWith("changed_buffers=")) || "", "changed_samples");
+    const peakBeforeMicro = numberFrom(lastPart, "peak_before_micro");
+    const peakAfterMicro = numberFrom(lastPart, "peak_after_micro");
+    const rmsBeforeMicro = numberFrom(lastPart, "rms_before_micro");
+    const rmsAfterMicro = numberFrom(lastPart, "rms_after_micro");
+    const peakBeforeMilli = numberFrom(lastPart, "peak_before_milli");
+    const peakAfterMilli = numberFrom(lastPart, "peak_after_milli");
+    const rmsBeforeMilli = numberFrom(lastPart, "rms_before_milli");
+    const rmsAfterMilli = numberFrom(lastPart, "rms_after_milli");
+    const maxPeakBefore = numberFrom(maxPart, "peak_before_micro");
+    const maxPeakAfter = numberFrom(maxPart, "peak_after_micro");
+    const maxRmsBefore = numberFrom(maxPart, "rms_before_micro");
+    const maxRmsAfter = numberFrom(maxPart, "rms_after_micro");
+    const changedBuffers = numberFrom(metricsPart, "changed_buffers");
+    const changedSamples = numberFrom(metricsPart, "changed_samples");
+    const processedSamples = numberFrom(metricsPart, "processed_samples");
+    const nonzeroSamples = numberFrom(metricsPart, "nonzero_samples");
     const appliedPreset = numberFrom(presetPart, "preset_applied");
     const actualPreset = numberFrom(presetPart, "actual_input_preset");
     const presetNames = ({ 1: "GENERIC", 6: "VOICE_RECOGNITION", 7: "VOICE_COMMUNICATION", 9: "UNPROCESSED", 10: "VOICE_PERFORMANCE" });
     const formatName = ({ 1: "PCM 16-bit", 2: "PCM float", 4: "PCM 32-bit" })[format] || "unknown / not detected";
+
+    function formatLevel(micro, milli) {
+      const level = micro !== null ? micro / 1000000 : (milli !== null ? milli / 1000 : null);
+      if (level === null) return "unknown";
+      const dbfs = level > 0 ? `${(20 * Math.log10(level)).toFixed(1)} dBFS` : "−∞ dBFS";
+      return `${level.toFixed(6)} (${dbfs})`;
+    }
 
     const findings = [];
     findings.push(
@@ -154,13 +175,27 @@
         `Confirmed: ${inputBuffers} AAudio input buffer(s) reached the plugin. Last path: ${lastPath}; format: ${formatName}; channels: ${channels === null ? "unknown" : channels}.`
       );
       if (boostedBuffers !== null && boostedBuffers > 0) {
+        const changedSampleSummary = processedSamples !== null
+          ? `${changedSamples === null ? "?" : changedSamples} of ${processedSamples} processed samples changed`
+          : `${changedSamples === null ? "?" : changedSamples} sample(s) changed`;
         findings.push(
-          `${boostedBuffers} input buffer(s) entered the gain stage; ${changedBuffers === null ? "?" : changedBuffers} buffer(s) contained sample changes across ${changedSamples === null ? "?" : changedSamples} sample(s).`
+          `${boostedBuffers} input buffer(s) entered the gain stage; ${changedBuffers === null ? "?" : changedBuffers} buffer(s) contained sample changes (${changedSampleSummary}).`
         );
-        if (peakBefore !== null && peakAfter !== null && rmsBefore !== null && rmsAfter !== null) {
+        if (nonzeroSamples !== null && processedSamples !== null) {
+          findings.push(`${nonzeroSamples} of ${processedSamples} input samples were non-zero before gain processing.`);
+        }
+        findings.push(
+          `Last input buffer: peak ${formatLevel(peakBeforeMicro, peakBeforeMilli)} → ${formatLevel(peakAfterMicro, peakAfterMilli)}; RMS ${formatLevel(rmsBeforeMicro, rmsBeforeMilli)} → ${formatLevel(rmsAfterMicro, rmsAfterMilli)}.`
+        );
+        if (maxPeakBefore !== null && maxPeakAfter !== null && maxRmsBefore !== null && maxRmsAfter !== null) {
           findings.push(
-            `Last input buffer levels: peak ${ (peakBefore / 1000).toFixed(3) } → ${ (peakAfter / 1000).toFixed(3) }; RMS ${ (rmsBefore / 1000).toFixed(3) } → ${ (rmsAfter / 1000).toFixed(3)} (normalized PCM; measured immediately before/after this plugin's gain stage).`
+            `Loudest buffer since plugin load: peak ${formatLevel(maxPeakBefore, null)} → ${formatLevel(maxPeakAfter, null)}; RMS ${formatLevel(maxRmsBefore, null)} → ${formatLevel(maxRmsAfter, null)}. This avoids mistaking a quiet final callback block for the level of the whole recording.`
           );
+        }
+        if (nonzeroSamples === 0 && processedSamples > 0) {
+          findings.push("All measured input samples were exactly zero. Check microphone access, the active input device, and whether Phoenix is supplying actual capture data to this AAudio callback.");
+        } else if (maxPeakBefore !== null && maxPeakBefore < 1000) {
+          findings.push("The loudest measured input peak remained below 0.001 full scale (−60 dBFS). The plugin is changing samples, but the signal reaching this hook is extremely quiet before the gain stage.");
         }
       } else {
         findings.push(
@@ -188,7 +223,7 @@
       const actualLabel = actualPreset === -1 ? "not available" : (presetNames[actualPreset] || String(actualPreset));
       findings.push(`Preset selected by plugin: ${appliedLabel}; last opened input stream reports: ${actualLabel}.`);
     }
-    const copyBypassed = numberFrom(segments.find((part) => part.startsWith("changed_buffers=")) || "", "callback_copy_bypassed");
+    const copyBypassed = numberFrom(metricsPart, "callback_copy_bypassed");
     if (copyBypassed !== null && copyBypassed > 0) {
       findings.push(`${copyBypassed} callback buffer(s) were passed through unchanged because a safe copy buffer was unavailable or too small.`);
     }
@@ -210,9 +245,10 @@
       streamPart || "input_streams=unavailable",
       inputPart || "AAudio input buffers=unavailable",
       boostedPart || "boosted=unavailable",
-      segments.find((part) => part.startsWith("changed_buffers=")) || "changed_buffers=unavailable",
+      changedPart || (numberFrom(boostedPart, "changed_buffers") !== null ? "(change counters included above; older native status format)" : "changed_buffers=unavailable"),
       presetPart || "preset_applied=unavailable actual_input_preset=unavailable",
       lastPart || "last=unavailable",
+      maxPart || "max_levels=unavailable",
       "",
       "LIMITATION",
       "This plugin hooks AAudio only. It does not intercept Java AudioRecord, MediaRecorder, or Oboe backends that do not use AAudio. The level readings describe the last AAudio input buffer only, not the final encoded voice message.",

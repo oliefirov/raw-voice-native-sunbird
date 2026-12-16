@@ -79,6 +79,8 @@ int main(void) {
    tramp(in, wrapped, buf, 4);
    status(NULL, 0, fake_reply, NULL);
    check(strstr(reply_buf, "peak_before_milli=900") != NULL && strstr(reply_buf, "peak_after_milli=998") != NULL, "status measures gain-stage peak change");
+   check(strstr(reply_buf, "peak_before_micro=900000") != NULL && strstr(reply_buf, "peak_after_micro=998022") != NULL, "status preserves sub-milli peak detail");
+   check(strstr(reply_buf, "max_levels=since_load") != NULL && strstr(reply_buf, "peak_before_micro=900000") != NULL, "status tracks maximum levels across callback buffers");
    check(near(buf[0], 0.1f) && near(buf[1], 0.4f), "AAudio source callback buffer remains unchanged; modified copy is forwarded");
    check(near(seen[0], 0.2f) && near(seen[1], 0.7848f) && near(seen[2], -0.9046f) && near(seen[3], 0.9980f), "float input boosted with soft limit");
    float quiet[4] = {0.1f, 0.4f, -0.5f, 0.9f};
@@ -128,6 +130,8 @@ int main(void) {
    check(strstr(reply_buf, "AAudio input buffers=5") != NULL, "status detects input activity even when boost is off");
    check(strstr(reply_buf, "boosted=3") != NULL, "status counts buffers that were actually boosted");
    check(strstr(reply_buf, "changed_buffers=3") != NULL, "status counts buffers containing changed samples");
+   check(strstr(reply_buf, "processed_samples=13") != NULL, "status counts all processed samples");
+   check(strstr(reply_buf, "nonzero_samples=13") != NULL, "status counts non-zero source samples");
    check(strstr(reply_buf, "callback_copy_bypassed=0") != NULL, "callback input was copied before modification");
    check(strstr(reply_buf, "peak_before_milli=") != NULL && strstr(reply_buf, "rms_after_milli=") != NULL, "status reports input/output sample levels");
    check(close_stream(opened) == 0, "close hook releases the stream context for reuse");
