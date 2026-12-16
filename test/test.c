@@ -15,12 +15,12 @@ typedef struct {
 } Api;
 typedef void (*Reply)(void *, const uint8_t *, size_t);
 typedef int32_t (*DataCallback)(void *, void *, void *, int32_t);
-typedef struct { int32_t direction, format, channels; } Stream;
+typedef struct { int32_t direction, format, channels, preset; } Stream;
 
 #define MAX 8
 static struct { void *target, *detour; } hooks[MAX];
 static int nhooks;
-static char reply_buf[300];
+static char reply_buf[1200];
 static int failures;
 
 static void fake_log(size_t c, uint32_t l, const uint8_t *t, size_t n) { (void)c; printf("  [log %u] %.*s\n", l, (int)n, t); }
@@ -53,41 +53,50 @@ int main(void) {
    int32_t *last_preset = dlsym(aaudio, "fake_last_preset");
    float *read_value = dlsym(aaudio, "fake_read_value");
 
-   check(init(&api) == 0 && nhooks == 3, "init installs 3 hooks");
+   check(init(&api) == 0 && nhooks == 5, "init installs 5 hooks");
    Api bad = {2, 0, 0, 0, 0};
    check(init(&bad) == 1, "init refuses an unknown ABI version");
 
    void (*preset)(void *, int32_t) = (void (*)(void *, int32_t))detour_of(aaudio, "AAudioStreamBuilder_setInputPreset");
    void (*setcb)(void *, DataCallback, void *) = detour_of(aaudio, "AAudioStreamBuilder_setDataCallback");
+   int32_t (*open_stream)(void *, void **) = detour_of(aaudio, "AAudioStreamBuilder_openStream");
+   int32_t (*close_stream)(void *) = detour_of(aaudio, "AAudioStream_close");
    int32_t (*rd)(void *, void *, int32_t, int64_t) = detour_of(aaudio, "AAudioStream_read");
 
    configure((const uint8_t *)"enabled=1 gain=2 preset=9", 25, fake_reply, NULL);
    printf("  config reply: %s\n", reply_buf);
    preset(NULL, 7);
    check(*last_preset == 9, "preset 7 becomes 9");
-
-   Stream in = {1, 2, 1}, out = {0, 2, 1}, in16 = {1, 1, 1};
+   Stream out = {0, 2, 1, 0};
    float buf[4] = {0.1f, 0.4f, -0.5f, 0.9f};
    setcb(NULL, app_cb, NULL);
+   void *opened = NULL;
+   check(open_stream(NULL, &opened) == 0 && opened != NULL, "open-stream hook observes stream creation");
+   Stream *in = (Stream *)opened;
    DataCallback tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
    void *wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
    check(tramp != NULL && tramp != app_cb && wrapped != NULL, "callback is wrapped");
-   tramp(&in, wrapped, buf, 4);
+   tramp(in, wrapped, buf, 4);
+   status(NULL, 0, fake_reply, NULL);
+   check(strstr(reply_buf, "peak_before_milli=900") != NULL && strstr(reply_buf, "peak_after_milli=998") != NULL, "status measures gain-stage peak change");
+   check(near(buf[0], 0.1f) && near(buf[1], 0.4f), "AAudio source callback buffer remains unchanged; modified copy is forwarded");
    check(near(seen[0], 0.2f) && near(seen[1], 0.7848f) && near(seen[2], -0.9046f) && near(seen[3], 0.9980f), "float input boosted with soft limit");
    float quiet[4] = {0.1f, 0.4f, -0.5f, 0.9f};
    tramp(&out, wrapped, quiet, 4);
    check(near(seen[1], 0.4f) && near(seen[3], 0.9f), "output stream untouched");
 
    int16_t s16[2] = {8000, -8000};
+   in->format = 1;
    setcb(NULL, (DataCallback)app_cb16, NULL);
    tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
    wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
-   tramp(&in16, wrapped, s16, 2);
+   tramp(in, wrapped, s16, 2);
    check(abs(seen16[0] - 15985) < 40 && abs(seen16[1] + 15985) < 40, "int16 input boosted");
 
    float rbuf[3];
    *read_value = 0.25f;
-   int32_t n = rd(&in, rbuf, 3, 0);
+   in->format = 2;
+   int32_t n = rd(in, rbuf, 3, 0);
    check(n == 3 && near(rbuf[0], 0.5f) && near(rbuf[2], 0.5f), "blocking read boosted");
 
    configure((const uint8_t *)"gain=-1", 7, fake_reply, NULL);
@@ -99,23 +108,29 @@ int main(void) {
    configure((const uint8_t *)"gain=1", 6, fake_reply, NULL);
    float same[2] = {0.3f, -0.3f};
    tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
+   in->format = 2;
    setcb(NULL, app_cb, NULL);
    tramp = *(DataCallback *)dlsym(aaudio, "fake_cb");
    wrapped = *(void **)dlsym(aaudio, "fake_cb_user");
-   tramp(&in, wrapped, same, 2);
+   tramp(in, wrapped, same, 2);
    check(near(seen[0], 0.3f), "gain 1 leaves samples alone");
 
    configure((const uint8_t *)"enabled=0 gain=4", 16, fake_reply, NULL);
    preset(NULL, 7);
    check(*last_preset == 7, "disabled: preset passes through");
-   tramp(&in, wrapped, same, 2);
+   tramp(in, wrapped, same, 2);
    check(near(seen[0], 0.3f), "disabled: no boost");
 
    status(NULL, 0, fake_reply, NULL);
    printf("  status: %s\n", reply_buf);
-   check(strstr(reply_buf, "hooks: preset=1 callback=1 read=1") != NULL, "status shows all hooks");
+   check(strstr(reply_buf, "hooks: preset=1 open=1 close=1 callback=1 read=1") != NULL, "status shows all hooks");
+   check(strstr(reply_buf, "actual_input_preset=9") != NULL, "status reports the opened input stream preset");
    check(strstr(reply_buf, "AAudio input buffers=5") != NULL, "status detects input activity even when boost is off");
    check(strstr(reply_buf, "boosted=3") != NULL, "status counts buffers that were actually boosted");
+   check(strstr(reply_buf, "changed_buffers=3") != NULL, "status counts buffers containing changed samples");
+   check(strstr(reply_buf, "callback_copy_bypassed=0") != NULL, "callback input was copied before modification");
+   check(strstr(reply_buf, "peak_before_milli=") != NULL && strstr(reply_buf, "rms_after_milli=") != NULL, "status reports input/output sample levels");
+   check(close_stream(opened) == 0, "close hook releases the stream context for reuse");
    unload();
    configure(NULL, 0, fake_reply, NULL);
    check(strstr(reply_buf, "enabled=0") != NULL, "unload turns it off");
