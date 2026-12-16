@@ -1,7 +1,7 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 1.2
+// @version 1.2.1
 // @author oliefirov
-// @permissions native, hooks
+// @permissions native hooks
 // @platform android-arm64
 "use strict";
 (() => {

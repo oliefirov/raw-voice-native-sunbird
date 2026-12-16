@@ -4,6 +4,11 @@ const vm = require("vm");
 
 const source = fs.readFileSync("plugin/raw-voice-native.js.in", "utf8");
 
+// Sunbird JavaScript plugin permissions are whitespace-separated. Keep this
+// header comma-free: "native," is parsed as an invalid permission token.
+assert.match(source, /^\/\/ @permissions native hooks$/m);
+assert.doesNotMatch(source, /^\/\/ @permissions .*[,]/m);
+
 async function bootPlugin(raw, withBridge = true) {
   let config;
   let report = "";

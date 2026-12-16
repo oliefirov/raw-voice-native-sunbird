@@ -1,6 +1,6 @@
 # raw-voice-native
 
-Source baseline: user-supplied v1.0 release archive. This development update is v1.2.
+Source baseline: user-supplied v1.0 release archive. This development update is v1.2.1.1.
 
 A Sunbird native plugin for Android arm64. It requests Android's **AAudio** `UNPROCESSED` input
 preset and can boost samples delivered by AAudio input callbacks or blocking reads. It preallocates
