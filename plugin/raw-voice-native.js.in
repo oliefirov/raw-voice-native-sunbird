@@ -1,5 +1,5 @@
-// @description Records Discord voice messages without noise cancellation, with an optional volume boost
-// @version 0.1.0
+// @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
+// @version 0.2.0
 // @author raw-voice
 // @permissions native
 // @platform android-arm64
@@ -14,14 +14,14 @@
     enabled: {
       type: "switch",
       title: "Raw microphone",
-      description: "Asks Android for unprocessed microphone audio. Applies to recordings you start afterwards.",
+      description: "Requests unprocessed input for new AAudio streams and enables the optional gain boost.",
       default: true,
       onChange: () => apply(),
     },
     source: {
       type: "select",
-      title: "Microphone source",
-      description: "If recording fails to start, try Generic microphone.",
+      title: "Microphone preset",
+      description: "Unprocessed is usually best. Generic and Voice recognition are fallbacks.",
       options: [
         { value: "9", label: "Unprocessed (recommended)" },
         { value: "1", label: "Generic microphone" },
@@ -33,39 +33,63 @@
     gain: {
       type: "number",
       title: "Volume boost",
-      description: "1 is unchanged, 2 is about +6 dB. Also affects voice calls. Press the go key to save.",
+      description: "1 is unchanged; 2 is roughly +6 dB before soft limiting. Affects AAudio input only.",
       default: 2,
       onChange: () => apply(),
     },
     status: {
       type: "button",
-      title: "Show status",
+      title: "Show status / diagnose",
       onPress() {
         if (lib === null) {
-          phoenix.ui.toast("raw-voice: the native library is not loaded");
+          phoenix.ui.toast(
+            "raw-voice: native library is not loaded. Check the plugin console and approve its native-code permission."
+          );
           return;
         }
-        const text = phoenix.native.call(lib, "rawvoice_status") || "no answer";
-        phoenix.log.info(`[raw-voice] ${text}`);
-        phoenix.ui.toast(text);
+
+        try {
+          const text = phoenix.native.call(lib, "rawvoice_status") || "native library returned no status";
+          phoenix.log.info(`[raw-voice] ${text}`);
+          const activity = /AAudio input buffers=(\d+)/.exec(text);
+          if (activity && Number(activity[1]) === 0) {
+            phoenix.ui.toast(
+              `${text}\nNo AAudio input has reached this hook yet. Start a fresh recording/call; if it stays at 0, Phoenix may be using AudioRecord or MediaRecorder, which this AAudio-only plugin cannot intercept.`
+            );
+          } else {
+            phoenix.ui.toast(text);
+          }
+        } catch (err) {
+          phoenix.log.error("[raw-voice] status call failed:", String(err));
+          phoenix.ui.toast(`raw-voice: status call failed: ${String(err)}`);
+        }
       },
     },
   });
 
-  const apply = () => {
+  function apply() {
     if (lib === null) return;
-    const gain = Number(settings.gain);
-    const safe = Number.isFinite(gain) && gain > 0 ? gain : 2;
-    const reply = phoenix.native.call(
-      lib,
-      "rawvoice_configure",
-      `enabled=${settings.enabled ? 1 : 0} gain=${safe} preset=${settings.source}`
-    );
-    phoenix.log.info(`[raw-voice] settings applied: ${reply}`);
-  };
+    const value = Number(settings.gain);
+    const safeGain = Number.isFinite(value) && value > 0 ? Math.min(value, 64) : 2;
+    const enabled = settings.enabled ? 1 : 0;
+    const source = String(settings.source || "9");
+
+    try {
+      const reply = phoenix.native.call(
+        lib,
+        "rawvoice_configure",
+        `enabled=${enabled} gain=${safeGain} preset=${source}`
+      );
+      phoenix.log.info(`[raw-voice] settings applied: ${reply || "no reply"}`);
+    } catch (err) {
+      phoenix.log.error("[raw-voice] applying settings failed:", String(err));
+    }
+  }
 
   if (!phoenix.native) {
-    phoenix.log.warn("[raw-voice] waiting for you to accept the native library");
+    phoenix.log.warn(
+      "[raw-voice] native permission is not available. Approve the plugin's native-code request, then disable and re-enable the plugin so it can load the library."
+    );
     return;
   }
 
@@ -73,10 +97,11 @@
     .load(LIB_URL, LIB_SHA256)
     .then((id) => {
       lib = id;
-      phoenix.log.info("[raw-voice] native library loaded");
+      phoenix.log.info("[raw-voice] native library loaded; use Show status / diagnose after starting a new recording");
       apply();
     })
     .catch((err) => {
-      phoenix.log.error("[raw-voice] could not load the native library:", String(err));
+      phoenix.log.error("[raw-voice] native library failed to load:", String(err));
+      phoenix.ui.toast(`raw-voice failed to load: ${String(err)}`);
     });
 })();

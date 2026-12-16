@@ -57,7 +57,7 @@ int main(void) {
    Api bad = {2, 0, 0, 0, 0};
    check(init(&bad) == 1, "init refuses an unknown ABI version");
 
-   int32_t (*preset)(void *, int32_t) = detour_of(aaudio, "AAudioStreamBuilder_setInputPreset");
+   void (*preset)(void *, int32_t) = (void (*)(void *, int32_t))detour_of(aaudio, "AAudioStreamBuilder_setInputPreset");
    void (*setcb)(void *, DataCallback, void *) = detour_of(aaudio, "AAudioStreamBuilder_setDataCallback");
    int32_t (*rd)(void *, void *, int32_t, int64_t) = detour_of(aaudio, "AAudioStream_read");
 
@@ -113,7 +113,9 @@ int main(void) {
 
    status(NULL, 0, fake_reply, NULL);
    printf("  status: %s\n", reply_buf);
-   check(strstr(reply_buf, "preset=1 callback=1 read=1") != NULL, "status shows all hooks");
+   check(strstr(reply_buf, "hooks: preset=1 callback=1 read=1") != NULL, "status shows all hooks");
+   check(strstr(reply_buf, "AAudio input buffers=5") != NULL, "status detects input activity even when boost is off");
+   check(strstr(reply_buf, "boosted=3") != NULL, "status counts buffers that were actually boosted");
    unload();
    configure(NULL, 0, fake_reply, NULL);
    check(strstr(reply_buf, "enabled=0") != NULL, "unload turns it off");

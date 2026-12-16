@@ -9,7 +9,7 @@ DataCallback fake_cb;
 void *fake_cb_user;
 float fake_read_value = 0.1f;
 
-int32_t AAudioStreamBuilder_setInputPreset(void *b, int32_t p) { (void)b; fake_last_preset = p; return 0; }
+void AAudioStreamBuilder_setInputPreset(void *b, int32_t p) { (void)b; fake_last_preset = p; }
 void AAudioStreamBuilder_setDataCallback(void *b, DataCallback cb, void *u) { (void)b; fake_cb = cb; fake_cb_user = u; }
 int32_t AAudioStream_getDirection(void *s) { return ((Stream *)s)->direction; }
 int32_t AAudioStream_getFormat(void *s) { return ((Stream *)s)->format; }
