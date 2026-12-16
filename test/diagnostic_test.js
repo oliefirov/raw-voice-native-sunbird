@@ -6,6 +6,7 @@ const source = fs.readFileSync("plugin/raw-voice-native.js.in", "utf8");
 
 // Sunbird JavaScript plugin permissions are whitespace-separated. Keep this
 // header comma-free: "native," is parsed as an invalid permission token.
+assert.match(source, /^\/\/ @version 1\.2\.2$/m);
 assert.match(source, /^\/\/ @permissions native hooks$/m);
 assert.doesNotMatch(source, /^\/\/ @permissions .*[,]/m);
 
@@ -32,12 +33,10 @@ async function bootPlugin(raw, withBridge = true) {
     },
     ...(withBridge ? {
       bridge: {
-        invoke: async (moduleId, methodId) => {
+        invoke: (moduleId, methodId) => {
           bridgeCalls.push({ moduleId, methodId });
           if (moduleId !== 61) throw new Error("unexpected host module");
-          if (methodId === 246) return { supportsUnprocessed: true, noiseSuppression: "unknown" };
-          if (methodId === 252) return { maxDurationMs: 120000, format: "opus" };
-          if (methodId === 255) return { microphone: "granted" };
+          if ([246, 252, 255].includes(methodId)) return true;
           throw new Error("unexpected Voice method");
         },
       },
@@ -89,10 +88,15 @@ async function runReport(raw) {
   assert(report.includes("IN_COMMUNICATION"));
   assert(report.includes("UNPROCESSED source is supported"));
   assert(report.includes("Acoustic_Echo_Canceler,Noise_Suppression"));
-  assert(report.includes("PHOENIX VOICE HOST DIAGNOSTICS (READ-ONLY)"));
-  assert(report.includes('Voice.capabilities: {"supportsUnprocessed":true,"noiseSuppression":"unknown"}'));
-  assert(report.includes('Voice.messageCapabilities: {"maxDurationMs":120000,"format":"opus"}'));
-  assert(report.includes('Voice.permissionState: {"microphone":"granted"}'));
+  assert(report.includes("PHOENIX VOICE HOST BRIDGE (DISPATCH ACKNOWLEDGEMENTS ONLY)"));
+  assert(report.includes("Sunbird Bridge.invoke returns a boolean"));
+  assert(report.includes("pinned to Phoenix Android schema versionCode 356207"));
+  assert(report.includes("Voice.capabilities: bridge.invoke returned true (boolean only; not the Voice method result)"));
+  assert(report.includes("Voice.messageCapabilities: bridge.invoke returned true (boolean only; not the Voice method result)"));
+  assert(report.includes("Voice.permissionState: bridge.invoke returned true (boolean only; not the Voice method result)"));
+  assert(!report.includes("supportsUnprocessed"));
+  assert(!report.includes("maxDurationMs"));
+  assert(!report.includes('"microphone":"granted"'));
   assert(!report.includes("changed_buffers=unavailable"));
   assert(!report.includes("across ? sample"));
 
@@ -130,6 +134,10 @@ async function runReport(raw) {
   assert(legacyReport.includes("373177 sample(s) changed"));
   assert(!legacyReport.includes("changed_buffers=unavailable"));
 
+  // Bridge.invoke returns a boolean acknowledgement, not a Voice method result.
+  // The diagnostics must not treat a successful dispatch as capabilities data.
+  assert(source.includes("boolean only; not the Voice method result"));
+
   // Sunbird invokes onChange with the committed select value. The plugin must
   // forward that exact value, not a stale getter value from its prior setting.
   const plugin = await bootPlugin(currentNativeStatus);
@@ -148,7 +156,7 @@ async function runReport(raw) {
   const withoutBridge = await bootPlugin(currentNativeStatus, false);
   assert(withoutBridge.report.includes("unavailable: hooks permission or Android host bridge unavailable"));
 
-  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS Phoenix Voice bridge diagnostics\nPASS graceful no-bridge fallback\nPASS gain selector forwards committed values\n");
+  process.stdout.write("PASS current diagnostic parser\nPASS legacy diagnostic parser\nPASS Phoenix Voice bridge boolean-result labeling\nPASS graceful no-bridge fallback\nPASS gain selector forwards committed values\n");
 })().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;

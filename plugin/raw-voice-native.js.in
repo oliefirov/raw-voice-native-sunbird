@@ -1,5 +1,5 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 1.2.1
+// @version 1.2.2
 // @author oliefirov
 // @permissions native hooks
 // @platform android-arm64
@@ -60,7 +60,7 @@
 
         try {
           const raw = phoenix.native.call(lib, "rawvoice_status") || "native library returned no status";
-          const hostDiagnostics = await collectPhoenixVoiceDiagnostics();
+          const hostDiagnostics = collectPhoenixVoiceDiagnostics();
           const report = makeDiagnosticReport(raw, hostDiagnostics);
           phoenix.log.info(`[raw-voice]\n${report}`);
 
@@ -95,11 +95,12 @@
     },
   });
 
-  // These are read-only Discord/Phoenix Voice host queries from the Android
-  // host schema. They are intentionally separate from JNI: the native plugin
-  // ABI does not hand this library a JavaVM/JNIEnv. The `hooks` permission is
-  // required for phoenix.bridge; without it, gain processing still works.
-  async function collectPhoenixVoiceDiagnostics() {
+  // Sunbird's public Bridge.invoke contract returns boolean, not the host
+  // method's result. The host-method IDs below are from Phoenix Android schema
+  // 356207. These calls only tell us whether the bridge accepted the dispatch;
+  // they do not expose the capability/permission payload to this plugin.
+  // Keep the probes explicitly labelled as acknowledgements, never as results.
+  function collectPhoenixVoiceDiagnostics() {
     if (!phoenix.bridge || typeof phoenix.bridge.invoke !== "function") {
       return { available: false, reason: "hooks permission or Android host bridge unavailable", values: [] };
     }
@@ -113,33 +114,13 @@
 
     for (const [name, methodId] of methods) {
       try {
-        const value = await phoenix.bridge.invoke(61, methodId);
-        values.push({ name, ok: true, value: sanitizeHostValue(value) });
+        const accepted = phoenix.bridge.invoke(61, methodId);
+        values.push({ name, returned: accepted === true });
       } catch (err) {
-        values.push({ name, ok: false, error: String(err) });
+        values.push({ name, returned: false, error: String(err) });
       }
     }
     return { available: true, values };
-  }
-
-  function sanitizeHostValue(value, depth = 0) {
-    if (depth > 5) return "[depth limit]";
-    if (value === null || value === undefined) return value === null ? null : "undefined";
-    if (typeof value === "string") return value.length > 1200 ? value.slice(0, 1200) + "…[truncated]" : value;
-    if (typeof value === "number" || typeof value === "boolean") return value;
-    if (Array.isArray(value)) return value.slice(0, 40).map((item) => sanitizeHostValue(item, depth + 1));
-    if (typeof value === "object") {
-      const output = {};
-      for (const key of Object.keys(value).slice(0, 60)) {
-        if (/(token|password|secret|authorization|credential)/i.test(key)) {
-          output[key] = "[redacted]";
-        } else {
-          output[key] = sanitizeHostValue(value[key], depth + 1);
-        }
-      }
-      return output;
-    }
-    return String(value);
   }
 
   function makeDiagnosticReport(raw, hostDiagnostics) {
@@ -218,15 +199,6 @@
     const sessionEffects = valueFrom(androidInfoPart, "session_effects");
     const presetNames = ({ 1: "GENERIC", 6: "VOICE_RECOGNITION", 7: "VOICE_COMMUNICATION", 9: "UNPROCESSED", 10: "VOICE_PERFORMANCE" });
     const formatName = ({ 1: "PCM 16-bit", 2: "PCM float", 4: "PCM 32-bit" })[format] || "unknown / not detected";
-
-    function safeJson(value) {
-      try {
-        const text = JSON.stringify(value);
-        return text === undefined ? String(value) : (text.length > 1600 ? text.slice(0, 1600) + "…[truncated]" : text);
-      } catch (_) {
-        return String(value);
-      }
-    }
 
     function formatLevel(micro, milli) {
       const level = micro !== null ? micro / 1000000 : (milli !== null ? milli / 1000 : null);
@@ -371,11 +343,12 @@
       "INTERPRETATION",
       ...findings.map((line) => `• ${line}`),
       "",
-      "PHOENIX VOICE HOST DIAGNOSTICS (READ-ONLY)",
+      "PHOENIX VOICE HOST BRIDGE (DISPATCH ACKNOWLEDGEMENTS ONLY)",
+      "Sunbird Bridge.invoke returns a boolean. A true value is not the Voice method's result or proof of its runtime capability values.",
+      "The Voice host method numbers are pinned to Phoenix Android schema versionCode 356207 and may change with Phoenix updates.",
       ...(hostDiagnostics && hostDiagnostics.available
-        ? hostDiagnostics.values.map((entry) => entry.ok
-          ? `${entry.name}: ${safeJson(entry.value)}`
-          : `${entry.name}: query failed (${entry.error})`)
+        ? hostDiagnostics.values.map((entry) =>
+          `${entry.name}: bridge.invoke returned ${entry.returned ? "true" : "false"} (boolean only; not the Voice method result)${entry.error ? ` (${entry.error})` : ""}`)
         : [`unavailable: ${hostDiagnostics ? hostDiagnostics.reason : "not queried"}`]),
       "",
       "RAW NATIVE COUNTERS",
