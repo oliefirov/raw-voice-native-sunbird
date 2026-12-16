@@ -1,5 +1,7 @@
 # raw-voice-native
 
+Source baseline: user-supplied v1.0 release archive. This development update is v1.1.
+
 A Sunbird native plugin for Android arm64. It requests Android's **AAudio** `UNPROCESSED` input
 preset and can boost samples delivered by AAudio input callbacks or blocking reads. It preallocates
 a per-stream copy for callback input, so it does not modify AAudio's original input buffer.
@@ -11,7 +13,28 @@ a per-stream copy for callback input, so it does not modify AAudio's original in
   sample boosting.
 - **Microphone preset**: Unprocessed (`9`), Generic (`1`), or Voice recognition (`6`).
 - **Volume boost**: choose 1×, 2×, 4×, 8×, 16×, 32×, or 64× from a selector. Changes apply immediately; the diagnostic shows the gain value confirmed by the native library.
-- **Show status / diagnose**: opens a scrollable native report with hook counts, opened-stream input preset, changed-sample counts, processed/non-zero sample totals, precise peak/RMS values for the last buffer, and the loudest-buffer peak/RMS since plugin load. The report can be copied to the clipboard; it is not shown in a short toast.
+- **Show status / diagnose**: opens a scrollable native report with hook counts, opened-stream preset, sample rate, device ID, AAudio session ID, sharing/performance modes, callback/burst sizes, changed-sample counts, precise peak/RMS values, Android AudioManager mode, the platform's UNPROCESSED support property, and a best-effort query of pre-processing effects attached to the AAudio session. The report can be copied to the clipboard.
 
 Settings apply to streams created after the change. Stop and start the recording or call before
 checking the counters. Do not leave the boost enabled for calls unless that is what you intend.
+
+## What the diagnostics can and cannot prove
+
+The stream's `UNPROCESSED` preset value only reports the AAudio configuration. The plugin also
+queries `AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED`, which Android documents as the
+support signal for an unprocessed source with the expected frequency range and level response. It
+reads the current Android audio mode and, when an AAudio session ID exists and the runtime permits
+it, attempts `AudioEffect.queryPreProcessings(session)` to list pre-processing effect descriptors
+registered to that session. This last method is a hidden (`@hide`) Android framework API, so hidden-API
+policy or OEM changes may block it; the report explicitly labels blocked/unknown results as inconclusive.
+
+AAudio returns `AAUDIO_SESSION_ID_NONE` by default unless the app requests/allocates a session ID.
+This plugin deliberately does not allocate one: Android notes that allocating or setting a session
+ID may increase stream latency. With session ID `-1`, per-session AudioEffect enumeration is not
+available through that stream ID.
+
+These are read-only diagnostics: the plugin does not change communication mode or disable effects.
+They cannot enumerate proprietary vendor-HAL processing or DSP implemented inside Phoenix after its
+AAudio callback. If the support property is true, the session query finds no effects (or cannot run),
+and the recording still sounds processed, the next investigation should instrument Phoenix's
+downstream capture/DSP pipeline rather than alter Android routing blindly.

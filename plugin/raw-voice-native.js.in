@@ -1,5 +1,5 @@
 // @description Requests Android's unprocessed AAudio input preset and optionally boosts captured AAudio samples
-// @version 1.0
+// @version 1.1
 // @author oliefirov
 // @permissions native
 // @platform android-arm64
@@ -14,7 +14,7 @@
     enabled: {
       type: "switch",
       title: "Raw microphone",
-      description: "Requests unprocessed input for new AAudio streams and enables the optional gain boost.",
+      description: "Requests Android unprocessed input for new AAudio streams and boosts AAudio samples. Phoenix or the device may still process audio afterwards.",
       default: true,
       onChange: (value) => apply({ enabled: value }),
     },
@@ -108,6 +108,8 @@
     const streamPart = segments.find((part) => part.startsWith("input_streams=")) || "";
     const presetPart = segments.find((part) => part.startsWith("preset_applied=")) || "";
     const configPart = segments.find((part) => part.startsWith("config:")) || "";
+    const streamInfoPart = segments.find((part) => part.startsWith("stream:")) || "";
+    const androidInfoPart = segments.find((part) => part.startsWith("android:")) || "";
 
     function numberFrom(segment, key) {
       const match = new RegExp("(?:^|\\s)" + key + "=(-?\\d+)(?:\\s|$)").exec(segment);
@@ -156,6 +158,16 @@
     const nativeGain = numberFrom(configPart, "gain");
     const nativeEnabled = numberFrom(configPart, "enabled");
     const nativePreset = numberFrom(configPart, "preset");
+    const sampleRate = numberFrom(streamInfoPart, "sample_rate");
+    const deviceId = numberFrom(streamInfoPart, "device_id");
+    const sessionId = numberFrom(streamInfoPart, "session_id");
+    const sharingMode = numberFrom(streamInfoPart, "sharing_mode");
+    const performanceMode = numberFrom(streamInfoPart, "performance_mode");
+    const framesPerBurst = numberFrom(streamInfoPart, "frames_per_burst");
+    const framesPerCallback = numberFrom(streamInfoPart, "frames_per_callback");
+    const audioMode = numberFrom(androidInfoPart, "audio_mode");
+    const unprocessedSupport = valueFrom(androidInfoPart, "unprocessed_supported");
+    const sessionEffects = valueFrom(androidInfoPart, "session_effects");
     const presetNames = ({ 1: "GENERIC", 6: "VOICE_RECOGNITION", 7: "VOICE_COMMUNICATION", 9: "UNPROCESSED", 10: "VOICE_PERFORMANCE" });
     const formatName = ({ 1: "PCM 16-bit", 2: "PCM float", 4: "PCM 32-bit" })[format] || "unknown / not detected";
 
@@ -233,6 +245,43 @@
       );
     }
 
+    if (streamInfoPart) {
+      const sharingLabel = sharingMode === 0 ? "exclusive" : sharingMode === 1 ? "shared" : sharingMode === -2 ? "unavailable" : String(sharingMode);
+      const performanceLabel = ({ 10: "none", 11: "power-saving", 12: "low-latency", 13: "power-saving-offloaded" })[performanceMode] || (performanceMode === -2 ? "unavailable" : String(performanceMode));
+      findings.push(`Opened AAudio stream: sample_rate=${sampleRate === null || sampleRate === -2 ? "unavailable" : `${sampleRate} Hz`}; device_id=${deviceId === null || deviceId === -2 ? "unavailable" : deviceId}; session_id=${sessionId === null ? "unknown" : sessionId}; sharing=${sharingLabel}; performance=${performanceLabel}; frames_per_burst=${framesPerBurst === null || framesPerBurst === -2 ? "unavailable" : framesPerBurst}; frames_per_callback=${framesPerCallback === null || framesPerCallback === -2 ? "unavailable" : framesPerCallback}.`);
+    }
+
+    if (audioMode !== null && audioMode >= 0) {
+      const modeLabel = ({ 0: "NORMAL", 1: "RINGTONE", 2: "IN_CALL", 3: "IN_COMMUNICATION", 4: "CALL_SCREENING" })[audioMode] || `mode ${audioMode}`;
+      findings.push(`Android AudioManager mode: ${modeLabel} (${audioMode}). This describes routing/communication mode; it is not proof by itself that a microphone effect is active.`);
+    } else {
+      findings.push("Android AudioManager mode could not be queried from this runtime.");
+    }
+
+    if (unprocessedSupport === "true") {
+      findings.push("Android reports that the UNPROCESSED source is supported with its expected frequency range and level response.");
+    } else if (unprocessedSupport === "false") {
+      findings.push("WARNING: Android reports that the UNPROCESSED source is not supported on this device. The stream may still report preset 9, but that does not establish a genuinely unprocessed hardware path.");
+    } else {
+      findings.push(`Android unprocessed-source support property: ${unprocessedSupport}. A null/unavailable property is not a positive support confirmation.`);
+    }
+
+    if (sessionId === -1) {
+      findings.push("AAudio returned AAUDIO_SESSION_ID_NONE (-1). No Java AudioEffect can be associated with this stream through a per-session ID. This does not rule out device/HAL processing or Phoenix-side DSP.");
+    } else if (sessionId !== null && sessionId >= 0) {
+      if (sessionEffects === "none") {
+        findings.push("Android's session pre-processing query returned no pre-processing effects for this AAudio session. Device/HAL processing and Phoenix-side DSP can still exist outside that query.");
+      } else if (sessionEffects === "none_or_null") {
+        findings.push("Android's session pre-processing query returned a null descriptor list. This is inconclusive; it does not prove that the capture path is effect-free.");
+      } else if (["unknown", "not-queryable", "query_unavailable", "query_hidden_or_unavailable", "query_blocked_or_failed", "class_unavailable"].includes(sessionEffects)) {
+        findings.push("A positive AAudio session ID is available, but this runtime could not query its pre-processing effect list.");
+      } else {
+        findings.push(`Android reports these pre-processing effect descriptors for this capture session: ${sessionEffects}. This hidden framework query is best-effort and is not a complete inventory of vendor HAL or Phoenix DSP.`);
+      }
+    } else {
+      findings.push("AAudio session ID is unavailable, so session-attached Android pre-processing effects could not be checked.");
+    }
+
     if (readCalls === 0 && callbackCalls > 0) {
       findings.push(
         "read=0 is not automatically an error: AAudio callback capture does not use AAudioStream_read."
@@ -266,6 +315,8 @@
       calls,
       configPart || "config: unavailable",
       streamPart || "input_streams=unavailable",
+      streamInfoPart || "stream: unavailable",
+      androidInfoPart || "android: framework diagnostics unavailable",
       inputPart || "AAudio input buffers=unavailable",
       boostedPart || "boosted=unavailable",
       changedPart || (numberFrom(boostedPart, "changed_buffers") !== null ? "(change counters included above; older native status format)" : "changed_buffers=unavailable"),
@@ -274,7 +325,7 @@
       maxPart || "max_levels=unavailable",
       "",
       "LIMITATION",
-      "This plugin hooks AAudio only. It does not intercept Java AudioRecord, MediaRecorder, or Oboe backends that do not use AAudio. The level readings describe the last AAudio input buffer only, not the final encoded voice message.",
+      "This plugin hooks AAudio only. It does not intercept Java AudioRecord, MediaRecorder, or Oboe backends that do not use AAudio. Framework effect enumeration is best-effort and does not reveal proprietary vendor HAL processing or Phoenix's own DSP. The level readings describe AAudio buffers before Phoenix's downstream processing, not the final encoded voice message.",
     ].join("\n");
   }
 

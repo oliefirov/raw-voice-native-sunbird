@@ -15,7 +15,11 @@ typedef struct {
 } Api;
 typedef void (*Reply)(void *, const uint8_t *, size_t);
 typedef int32_t (*DataCallback)(void *, void *, void *, int32_t);
-typedef struct { int32_t direction, format, channels, preset; } Stream;
+typedef struct {
+   int32_t direction, format, channels, preset;
+   int32_t sample_rate, device_id, session_id, sharing_mode;
+   int32_t performance_mode, frames_per_burst, frames_per_callback;
+} Stream;
 
 #define MAX 8
 static struct { void *target, *detour; } hooks[MAX];
@@ -67,7 +71,7 @@ int main(void) {
    printf("  config reply: %s\n", reply_buf);
    preset(NULL, 7);
    check(*last_preset == 9, "preset 7 becomes 9");
-   Stream out = {0, 2, 1, 0};
+   Stream out = {0, 2, 1, 0, 48000, 0, -1, 1, 10, 192, 192};
    float buf[4] = {0.1f, 0.4f, -0.5f, 0.9f};
    setcb(NULL, app_cb, NULL);
    void *opened = NULL;
@@ -128,6 +132,10 @@ int main(void) {
    printf("  status: %s\n", reply_buf);
    check(strstr(reply_buf, "hooks: preset=1 open=1 close=1 callback=1 read=1") != NULL, "status shows all hooks");
    check(strstr(reply_buf, "actual_input_preset=9") != NULL, "status reports the opened input stream preset");
+   check(strstr(reply_buf, "stream: sample_rate=48000 device_id=5 session_id=42 sharing_mode=1 performance_mode=12 frames_per_burst=192 frames_per_callback=192") != NULL,
+         "status reports actual AAudio stream metadata");
+   check(strstr(reply_buf, "unprocessed_supported=unknown") != NULL,
+         "host test safely reports Android-only framework properties as unavailable");
    check(strstr(reply_buf, "AAudio input buffers=5") != NULL, "status detects input activity even when boost is off");
    check(strstr(reply_buf, "boosted=3") != NULL, "status counts buffers that were actually boosted");
    check(strstr(reply_buf, "changed_buffers=3") != NULL, "status counts buffers containing changed samples");

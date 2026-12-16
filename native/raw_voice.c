@@ -16,6 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -95,6 +98,14 @@ static atomic_ullong nonzero_samples;
 static atomic_int last_format;
 static atomic_int last_channels;
 static atomic_int last_path;
+/* Actual AAudio input-stream configuration (-2 means unavailable/not queried). */
+static atomic_int last_stream_sample_rate = -2;
+static atomic_int last_stream_device_id = -2;
+static atomic_int last_stream_session_id = -2;
+static atomic_int last_stream_sharing_mode = -2;
+static atomic_int last_stream_performance_mode = -2;
+static atomic_int last_stream_frames_per_burst = -2;
+static atomic_int last_stream_frames_per_callback = -2;
 
 static void *orig_preset;
 static void *orig_open;
@@ -107,6 +118,13 @@ static int32_t (*get_format)(void *);
 static int32_t (*get_channels)(void *);
 static int32_t (*get_input_preset)(void *);
 static int32_t (*get_buffer_capacity)(void *);
+static int32_t (*get_sample_rate)(void *);
+static int32_t (*get_device_id)(void *);
+static int32_t (*get_session_id)(void *);
+static int32_t (*get_sharing_mode)(void *);
+static int32_t (*get_performance_mode)(void *);
+static int32_t (*get_frames_per_burst)(void *);
+static int32_t (*get_frames_per_callback)(void *);
 
 static atomic_bool hooked_preset, hooked_open, hooked_close, hooked_callback, hooked_read;
 static _Atomic(Wrapped *) wrapper_list[MAX_TRACKED_WRAPPERS];
@@ -337,6 +355,13 @@ static int32_t detour_open_stream(void *builder, void **stream_out) {
       atomic_fetch_add(&input_streams, 1);
       int32_t actual = get_input_preset ? get_input_preset(*stream_out) : -1;
       atomic_store(&last_actual_preset, actual);
+      atomic_store(&last_stream_sample_rate, get_sample_rate ? get_sample_rate(*stream_out) : -2);
+      atomic_store(&last_stream_device_id, get_device_id ? get_device_id(*stream_out) : -2);
+      atomic_store(&last_stream_session_id, get_session_id ? get_session_id(*stream_out) : -2);
+      atomic_store(&last_stream_sharing_mode, get_sharing_mode ? get_sharing_mode(*stream_out) : -2);
+      atomic_store(&last_stream_performance_mode, get_performance_mode ? get_performance_mode(*stream_out) : -2);
+      atomic_store(&last_stream_frames_per_burst, get_frames_per_burst ? get_frames_per_burst(*stream_out) : -2);
+      atomic_store(&last_stream_frames_per_callback, get_frames_per_callback ? get_frames_per_callback(*stream_out) : -2);
 
       Wrapped *w = find_wrapper_for_builder(builder);
       if (w != NULL && get_format && get_channels) {
@@ -481,6 +506,13 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
    atomic_store(&last_path, PATH_NONE);
    atomic_store(&last_format, 0);
    atomic_store(&last_channels, 0);
+   atomic_store(&last_stream_sample_rate, -2);
+   atomic_store(&last_stream_device_id, -2);
+   atomic_store(&last_stream_session_id, -2);
+   atomic_store(&last_stream_sharing_mode, -2);
+   atomic_store(&last_stream_performance_mode, -2);
+   atomic_store(&last_stream_frames_per_burst, -2);
+   atomic_store(&last_stream_frames_per_callback, -2);
    atomic_store(&last_peak_before_milli, 0);
    atomic_store(&last_peak_after_milli, 0);
    atomic_store(&last_rms_before_milli, 0);
@@ -514,6 +546,13 @@ EXPORT int32_t sunbird_native_init(const SunbirdApi *given) {
    get_channels = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getChannelCount");
    get_input_preset = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getInputPreset");
    get_buffer_capacity = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getBufferCapacityInFrames");
+   get_sample_rate = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getSampleRate");
+   get_device_id = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getDeviceId");
+   get_session_id = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getSessionId");
+   get_sharing_mode = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getSharingMode");
+   get_performance_mode = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getPerformanceMode");
+   get_frames_per_burst = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getFramesPerBurst");
+   get_frames_per_callback = (int32_t (*)(void *))dlsym(aaudio_handle, "AAudioStream_getFramesPerDataCallback");
    if (!get_direction || !get_format || !get_channels) {
       say(LOG_WARN, "AAudio stream query functions are missing; sample boosting is unavailable");
    }
@@ -589,6 +628,199 @@ EXPORT void rawvoice_configure(const uint8_t *arg, size_t len, Reply reply, void
    answer(reply, slot, out);
 }
 
+/*
+ * Read-only framework diagnostics. These calls run only when the user opens the
+ * status sheet, never on AAudio's real-time callback thread. If the Android
+ * runtime hides JNI entry points or hidden AudioEffect query APIs, the report
+ * degrades to "unavailable" rather than changing the audio path.
+ */
+#ifdef __ANDROID__
+static void clear_jni_exception(JNIEnv *env) {
+   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+static void copy_jstring(JNIEnv *env, jstring value, char *out, size_t out_size) {
+   if (out_size == 0) return;
+   out[0] = 0;
+   if (value == NULL) return;
+   const char *chars = (*env)->GetStringUTFChars(env, value, NULL);
+   if (chars == NULL) { clear_jni_exception(env); return; }
+   snprintf(out, out_size, "%s", chars);
+   (*env)->ReleaseStringUTFChars(env, value, chars);
+}
+
+static void android_framework_diagnostics(char *out, size_t out_size, int session_id) {
+   if (out_size == 0) return;
+   snprintf(out, out_size,
+      "android: jni=unavailable audio_mode=unknown unprocessed_supported=unknown session_effects=unknown");
+
+   void *art = dlopen("libart.so", RTLD_NOW | RTLD_LOCAL);
+   void *symbol = dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs");
+   if (symbol == NULL && art != NULL) symbol = dlsym(art, "JNI_GetCreatedJavaVMs");
+   if (symbol == NULL) return;
+
+   typedef jint (*GetCreatedVMs)(JavaVM **, jsize, jsize *);
+   GetCreatedVMs get_vms = (GetCreatedVMs)symbol;
+   JavaVM *vm = NULL;
+   jsize count = 0;
+   if (get_vms(&vm, 1, &count) != JNI_OK || count < 1 || vm == NULL) return;
+
+   JNIEnv *env = NULL;
+   int attached_here = 0;
+   jint env_result = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+   if (env_result == JNI_EDETACHED) {
+      if ((*vm)->AttachCurrentThread(vm, (void **)&env, NULL) != JNI_OK || env == NULL) return;
+      attached_here = 1;
+   } else if (env_result != JNI_OK || env == NULL) {
+      return;
+   }
+
+   int mode = -1;
+   char unprocessed[32] = "unknown";
+   char effects[384] = "not-queryable";
+
+   jclass activity_thread = (*env)->FindClass(env, "android/app/ActivityThread");
+   if (activity_thread != NULL) {
+      jmethodID current_application = (*env)->GetStaticMethodID(
+         env, activity_thread, "currentApplication", "()Landroid/app/Application;");
+      if (current_application != NULL && !(*env)->ExceptionCheck(env)) {
+         jobject application = (*env)->CallStaticObjectMethod(env, activity_thread, current_application);
+         if (!(*env)->ExceptionCheck(env) && application != NULL) {
+            jclass context_class = (*env)->FindClass(env, "android/content/Context");
+            jmethodID get_service = context_class ? (*env)->GetMethodID(
+               env, context_class, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+            if (get_service != NULL && !(*env)->ExceptionCheck(env)) {
+               jstring service_name = (*env)->NewStringUTF(env, "audio");
+               jobject audio_manager = service_name ? (*env)->CallObjectMethod(
+                  env, application, get_service, service_name) : NULL;
+               if (!(*env)->ExceptionCheck(env) && audio_manager != NULL) {
+                  jclass manager_class = (*env)->FindClass(env, "android/media/AudioManager");
+                  if (manager_class != NULL) {
+                     jmethodID get_mode = (*env)->GetMethodID(env, manager_class, "getMode", "()I");
+                     if (get_mode != NULL && !(*env)->ExceptionCheck(env)) {
+                        mode = (*env)->CallIntMethod(env, audio_manager, get_mode);
+                        if ((*env)->ExceptionCheck(env)) { clear_jni_exception(env); mode = -1; }
+                     }
+                     jmethodID get_property = (*env)->GetMethodID(
+                        env, manager_class, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;");
+                     if (get_property != NULL && !(*env)->ExceptionCheck(env)) {
+                        jstring key = (*env)->NewStringUTF(
+                           env, "android.media.property.SUPPORT_AUDIO_SOURCE_UNPROCESSED");
+                        jstring property = key ? (jstring)(*env)->CallObjectMethod(
+                           env, audio_manager, get_property, key) : NULL;
+                        if ((*env)->ExceptionCheck(env)) {
+                           clear_jni_exception(env);
+                        } else if (property != NULL) {
+                           copy_jstring(env, property, unprocessed, sizeof unprocessed);
+                        } else {
+                           snprintf(unprocessed, sizeof unprocessed, "null");
+                        }
+                        if (key) (*env)->DeleteLocalRef(env, key);
+                        if (property) (*env)->DeleteLocalRef(env, property);
+                     } else {
+                        clear_jni_exception(env);
+                     }
+                     (*env)->DeleteLocalRef(env, manager_class);
+                  } else {
+                     clear_jni_exception(env);
+                  }
+                  (*env)->DeleteLocalRef(env, audio_manager);
+               } else {
+                  clear_jni_exception(env);
+               }
+               if (service_name) (*env)->DeleteLocalRef(env, service_name);
+            } else {
+               clear_jni_exception(env);
+            }
+            if (context_class) (*env)->DeleteLocalRef(env, context_class);
+            (*env)->DeleteLocalRef(env, application);
+         } else {
+            clear_jni_exception(env);
+         }
+      } else {
+         clear_jni_exception(env);
+      }
+      (*env)->DeleteLocalRef(env, activity_thread);
+   } else {
+      clear_jni_exception(env);
+   }
+
+   if (session_id > 0) {
+      jclass effect_class = (*env)->FindClass(env, "android/media/audiofx/AudioEffect");
+      if (effect_class != NULL) {
+         jmethodID query = (*env)->GetStaticMethodID(
+            env, effect_class, "queryPreProcessings",
+            "(I)[Landroid/media/audiofx/AudioEffect$Descriptor;");
+         if (query != NULL && !(*env)->ExceptionCheck(env)) {
+            jobjectArray descriptors = (jobjectArray)(*env)->CallStaticObjectMethod(
+               env, effect_class, query, (jint)session_id);
+            if (!(*env)->ExceptionCheck(env)) {
+               if (descriptors == NULL) {
+                  snprintf(effects, sizeof effects, "none_or_null");
+               } else {
+                  jsize n = (*env)->GetArrayLength(env, descriptors);
+                  if (n == 0) {
+                     snprintf(effects, sizeof effects, "none");
+                  } else {
+                     effects[0] = 0;
+                     jclass desc_class = (*env)->FindClass(env, "android/media/audiofx/AudioEffect$Descriptor");
+                     jfieldID name_field = desc_class ? (*env)->GetFieldID(
+                        env, desc_class, "name", "Ljava/lang/String;") : NULL;
+                     if (name_field == NULL) clear_jni_exception(env);
+                     for (jsize i = 0; i < n && name_field != NULL; i++) {
+                        jobject descriptor = (*env)->GetObjectArrayElement(env, descriptors, i);
+                        jstring name = descriptor ? (jstring)(*env)->GetObjectField(
+                           env, descriptor, name_field) : NULL;
+                        char name_text[96] = "unnamed";
+                        copy_jstring(env, name, name_text, sizeof name_text);
+                        for (char *ch = name_text; *ch; ch++) {
+                           if (*ch == ' ' || *ch == '\t' || *ch == '\n') *ch = '_';
+                        }
+                        size_t used = strlen(effects);
+                        if (used < sizeof effects - 1) {
+                           snprintf(effects + used, sizeof effects - used,
+                              "%s%s", used ? "," : "", name_text);
+                        }
+                        if (name) (*env)->DeleteLocalRef(env, name);
+                        if (descriptor) (*env)->DeleteLocalRef(env, descriptor);
+                     }
+                     if (desc_class) (*env)->DeleteLocalRef(env, desc_class);
+                     if (effects[0] == 0) snprintf(effects, sizeof effects, "query_unavailable");
+                  }
+               }
+               if (descriptors) (*env)->DeleteLocalRef(env, descriptors);
+            } else {
+               clear_jni_exception(env);
+               snprintf(effects, sizeof effects, "query_blocked_or_failed");
+            }
+         } else {
+            clear_jni_exception(env);
+            snprintf(effects, sizeof effects, "query_hidden_or_unavailable");
+         }
+         (*env)->DeleteLocalRef(env, effect_class);
+      } else {
+         clear_jni_exception(env);
+         snprintf(effects, sizeof effects, "class_unavailable");
+      }
+   } else if (session_id == -1) {
+      snprintf(effects, sizeof effects, "not_queryable_no_session_id");
+   }
+
+   snprintf(out, out_size,
+      "android: jni=ok audio_mode=%d unprocessed_supported=%s session_effects=%s",
+      mode, unprocessed, effects);
+
+   if (attached_here) (*vm)->DetachCurrentThread(vm);
+   if (art != NULL) dlclose(art);
+}
+#else
+static void android_framework_diagnostics(char *out, size_t out_size, int session_id) {
+   (void)session_id;
+   if (out_size) snprintf(out, out_size,
+      "android: jni=not_available_in_host_test audio_mode=unknown unprocessed_supported=unknown session_effects=unknown");
+}
+#endif
+
 EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *slot) {
    (void)arg;
    (void)len;
@@ -599,12 +831,18 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
       default: break;
    }
 
-   char out[1600];
+   char android_info[640];
+   const int session_id = atomic_load(&last_stream_session_id);
+   android_framework_diagnostics(android_info, sizeof android_info, session_id);
+
+   char out[3200];
    snprintf(out, sizeof out,
             "hooks: preset=%d open=%d close=%d callback=%d read=%d | "
             "calls: preset=%llu open=%llu close=%llu callback=%llu read=%llu | "
             "config: enabled=%d gain=%g preset=%d | "
-            "input_streams=%llu | AAudio input buffers=%llu | "
+            "input_streams=%llu | "
+            "stream: sample_rate=%d device_id=%d session_id=%d sharing_mode=%d performance_mode=%d frames_per_burst=%d frames_per_callback=%d | "
+            "%s | AAudio input buffers=%llu | "
             "boosted=%llu | changed_buffers=%llu changed_samples=%llu processed_samples=%llu nonzero_samples=%llu callback_copy_bypassed=%llu | "
             "preset_applied=%d actual_input_preset=%d | "
             "last=%s format=%d channels=%d peak_before_milli=%d peak_after_milli=%d "
@@ -625,6 +863,14 @@ EXPORT void rawvoice_status(const uint8_t *arg, size_t len, Reply reply, void *s
             (double)atomic_load(&gain),
             atomic_load(&preset),
             atomic_load(&input_streams),
+            atomic_load(&last_stream_sample_rate),
+            atomic_load(&last_stream_device_id),
+            atomic_load(&last_stream_session_id),
+            atomic_load(&last_stream_sharing_mode),
+            atomic_load(&last_stream_performance_mode),
+            atomic_load(&last_stream_frames_per_burst),
+            atomic_load(&last_stream_frames_per_callback),
+            android_info,
             atomic_load(&input_buffers),
             atomic_load(&boosted_buffers),
             atomic_load(&changed_buffers),

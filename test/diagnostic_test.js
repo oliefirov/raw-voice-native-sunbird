@@ -50,7 +50,10 @@ async function runReport(raw) {
     "hooks: preset=1 open=1 close=1 callback=1 read=1 | " +
     "calls: preset=1 open=1 close=1 callback=589 read=0 | " +
     "config: enabled=1 gain=64 preset=9 | " +
-    "input_streams=1 | AAudio input buffers=589 | boosted=589 | " +
+    "input_streams=1 | " +
+    "stream: sample_rate=48000 device_id=5 session_id=42 sharing_mode=1 performance_mode=12 frames_per_burst=192 frames_per_callback=192 | " +
+    "android: jni=ok audio_mode=3 unprocessed_supported=true session_effects=Acoustic_Echo_Canceler,Noise_Suppression | " +
+    "AAudio input buffers=589 | boosted=589 | " +
     "changed_buffers=553 changed_samples=373177 processed_samples=376960 nonzero_samples=374000 callback_copy_bypassed=0 | " +
     "preset_applied=9 actual_input_preset=9 | " +
     "last=callback format=2 channels=1 peak_before_milli=0 peak_after_milli=0 rms_before_milli=0 rms_after_milli=0 peak_before_micro=120 peak_after_micro=240 rms_before_micro=40 rms_after_micro=80 | " +
@@ -62,8 +65,39 @@ async function runReport(raw) {
   assert(report.includes("373177 of 376960 processed samples changed"));
   assert(report.includes("0.016000"));
   assert(report.includes("max_levels=since_load"));
+  assert(report.includes("sample_rate=48000 Hz"));
+  assert(report.includes("device_id=5"));
+  assert(report.includes("session_id=42"));
+  assert(report.includes("IN_COMMUNICATION"));
+  assert(report.includes("UNPROCESSED source is supported"));
+  assert(report.includes("Acoustic_Echo_Canceler,Noise_Suppression"));
   assert(!report.includes("changed_buffers=unavailable"));
   assert(!report.includes("across ? sample"));
+
+
+  const noSessionStatus = currentNativeStatus
+    .replace("session_id=42", "session_id=-1")
+    .replace("unprocessed_supported=true", "unprocessed_supported=false")
+    .replace("session_effects=Acoustic_Echo_Canceler,Noise_Suppression", "session_effects=not_queryable_no_session_id");
+  const noSessionReport = await runReport(noSessionStatus);
+  assert(noSessionReport.includes("UNPROCESSED source is not supported"));
+  assert(noSessionReport.includes("AAUDIO_SESSION_ID_NONE (-1)"));
+  assert(noSessionReport.includes("not rule out device/HAL processing"));
+
+  const nullEffectsStatus = currentNativeStatus.replace(
+    "session_effects=Acoustic_Echo_Canceler,Noise_Suppression",
+    "session_effects=none_or_null"
+  );
+  const nullEffectsReport = await runReport(nullEffectsStatus);
+  assert(nullEffectsReport.includes("returned a null descriptor list"));
+  assert(!nullEffectsReport.includes("Android reports these pre-processing effect descriptors"));
+
+  const hiddenEffectsStatus = currentNativeStatus.replace(
+    "session_effects=Acoustic_Echo_Canceler,Noise_Suppression",
+    "session_effects=query_hidden_or_unavailable"
+  );
+  const hiddenEffectsReport = await runReport(hiddenEffectsStatus);
+  assert(hiddenEffectsReport.includes("could not query its pre-processing effect list"));
 
   // v0.6.0 grouped the changed counters into the same segment as boosted=.
   const legacyStatus = currentNativeStatus
